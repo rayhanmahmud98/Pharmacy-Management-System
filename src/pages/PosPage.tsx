@@ -67,7 +67,15 @@ export const PosPage: React.FC<Props> = ({ user, settings }) => {
   const idempotencyKeyRef = useRef<string>(newIdempotencyKey());
   const currencySym = settings.currency_symbol || '৳';
 
+  const canAccessCash = Boolean(
+    user.permissions['cash.open'] || user.permissions['cash.close'] || user.permissions['cash.force_close']
+  );
+
   async function loadCounterSession(counter = counterCode) {
+    if (!canAccessCash) {
+      setActiveCounterSession(null);
+      return;
+    }
     const fin = await apiFetch<{ activeSummary: { session: { session_number: string } } | null }>(
       `/api/finance?counterCode=${encodeURIComponent(counter)}`,
       { headers: { 'X-Counter-Id': counter } }
@@ -379,10 +387,16 @@ export const PosPage: React.FC<Props> = ({ user, settings }) => {
                         (m.barcode && m.barcode.toLowerCase() === q) ||
                         (m.medicine_code && m.medicine_code.toLowerCase() === q)
                     );
-                    if (exact && Number(exact.sellable_stock_base || 0) > 0) {
-                      addMedicineToCart(exact);
-                      setSearch('');
+                    if (!exact) {
+                      setError(`No medicine matched scanned barcode/code "${search.trim()}"`);
+                      return;
                     }
+                    if (Number(exact.sellable_stock_base || 0) <= 0) {
+                      setError(`${exact.brand_name} (${search.trim()}) has no active sellable stock`);
+                      return;
+                    }
+                    addMedicineToCart(exact);
+                    setSearch('');
                   }
                 }}
                 className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600"

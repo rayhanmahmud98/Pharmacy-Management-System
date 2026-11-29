@@ -99,7 +99,15 @@ export default function App() {
     { id: 'admin', label: 'Admin & Backups', icon: Settings, perm: 'admin.users' },
   ].filter((item) => {
     if (!item.perm) return true;
-    if (item.id === 'finance') return user.permissions['cash.open'] || user.permissions['cash.close'] || user.permissions['expenses.manage'];
+    if (item.id === 'finance') {
+      return Boolean(
+        user.permissions['cash.open'] ||
+          user.permissions['cash.close'] ||
+          user.permissions['cash.force_close'] ||
+          user.permissions['expenses.manage'] ||
+          user.permissions['expenses.reverse']
+      );
+    }
     if (item.id === 'admin') return user.permissions['admin.users'] || user.permissions['admin.backup'] || user.permissions['admin.audit'] || user.permissions['admin.settings'];
     return Boolean(user.permissions[item.perm]);
   });
@@ -257,6 +265,12 @@ export default function App() {
                 <DashboardPage
                   onNavigate={setActiveTab}
                   canViewProfit={Boolean(user.permissions['reports.profit'])}
+                  canSell={Boolean(user.permissions['pos.sell'])}
+                  canViewInventory={Boolean(user.permissions['inventory.view'])}
+                  canCreatePurchase={Boolean(user.permissions['purchases.view'] && user.permissions['purchases.create'])}
+                  canViewCash={Boolean(
+                    user.permissions['cash.open'] || user.permissions['cash.close'] || user.permissions['cash.force_close']
+                  )}
                 />
               )}
               {currentNav.id === 'pos' && (
@@ -270,7 +284,9 @@ export default function App() {
               )}
               {currentNav.id === 'parties' && <PartiesPage user={user} />}
               {currentNav.id === 'finance' && <FinancePage user={user} />}
-              {currentNav.id === 'reports' && <ReportsPage />}
+              {currentNav.id === 'reports' && (
+                <ReportsPage canViewProfit={Boolean(user.permissions['reports.profit'])} />
+              )}
               {currentNav.id === 'admin' && (
                 <AdminPage user={user} onRefreshBootstrap={refreshBootstrap} />
               )}

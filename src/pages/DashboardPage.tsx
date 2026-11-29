@@ -4,18 +4,25 @@ import { apiFetch, formatBDT, formatQty } from '../lib/api';
 
 interface DashboardData {
   today: string;
+  access?: {
+    cash: boolean;
+    expenses: boolean;
+    sales: boolean;
+    profit: boolean;
+    parties: boolean;
+  };
   kpis: {
     todaySaleCount: number;
-    todayNetSales: string;
-    todayGrossProfit: string;
-    todayExpenses: string;
-    customerDueTotal: string;
-    supplierDueTotal: string;
+    todayNetSales: string | null;
+    todayGrossProfit: string | null;
+    todayExpenses: string | null;
+    customerDueTotal: string | null;
+    supplierDueTotal: string | null;
     activeDrawerExpectedCash: string | null;
     activeCashSessionNumber: string | null;
     activeCounterCode?: string | null;
     openDrawerCount?: number;
-    totalOpenDrawerExpectedCash?: string;
+    totalOpenDrawerExpectedCash?: string | null;
   };
   alerts: {
     expiryWarningDays: number;
@@ -51,9 +58,20 @@ interface DashboardData {
 interface Props {
   onNavigate: (tab: string) => void;
   canViewProfit: boolean;
+  canSell?: boolean;
+  canViewInventory?: boolean;
+  canCreatePurchase?: boolean;
+  canViewCash?: boolean;
 }
 
-export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) => {
+export const DashboardPage: React.FC<Props> = ({
+  onNavigate,
+  canViewProfit,
+  canSell = false,
+  canViewInventory = false,
+  canCreatePurchase = false,
+  canViewCash = false,
+}) => {
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState('');
 
@@ -70,6 +88,9 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
     return <div className="p-6 text-sm text-slate-500">Loading pharmacy operational overview...</div>;
   }
 
+  const hasCashAccess = data.access ? data.access.cash : canViewCash;
+  const hasSalesAccess = data.access ? data.access.sales : data.kpis.todayNetSales !== null;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -79,14 +100,16 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
             Business Date: {data.today} · Expiry Warning Window: {data.alerts.expiryWarningDays} days
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('pos')}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap shrink-0"
-        >
-          <ShoppingCart className="w-4 h-4" />
-          Open POS Counter
-        </button>
+        {canSell && (
+          <button
+            type="button"
+            onClick={() => onNavigate('pos')}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap shrink-0"
+          >
+            <ShoppingCart className="w-4 h-4" />
+            Open POS Counter
+          </button>
+        )}
       </div>
 
       {/* KPI Grid */}
@@ -94,20 +117,22 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
         <div className="bg-white border border-slate-200 rounded-lg p-4">
           <div className="text-xs font-medium text-slate-500">Today's Net Sales</div>
           <div className="text-2xl font-bold text-slate-900 font-mono-num mt-1">
-            {formatBDT(data.kpis.todayNetSales)}
+            {hasSalesAccess && data.kpis.todayNetSales !== null ? formatBDT(data.kpis.todayNetSales) : 'Restricted'}
           </div>
           <div className="text-xs text-slate-500 mt-1">
-            {data.kpis.todaySaleCount} completed invoice{data.kpis.todaySaleCount === 1 ? '' : 's'}
+            {hasSalesAccess
+              ? `${data.kpis.todaySaleCount} completed invoice${data.kpis.todaySaleCount === 1 ? '' : 's'}`
+              : 'Restricted access'}
           </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-lg p-4">
           <div className="text-xs font-medium text-slate-500">Today's Gross Profit (Batch COGS)</div>
           <div className="text-2xl font-bold text-emerald-700 font-mono-num mt-1">
-            {canViewProfit ? formatBDT(data.kpis.todayGrossProfit) : 'Restricted'}
+            {canViewProfit && data.kpis.todayGrossProfit !== null ? formatBDT(data.kpis.todayGrossProfit) : 'Restricted'}
           </div>
           <div className="text-xs text-slate-500 mt-1">
-            Expenses today: {formatBDT(data.kpis.todayExpenses)}
+            Expenses today: {data.kpis.todayExpenses !== null ? formatBDT(data.kpis.todayExpenses) : 'Restricted'}
           </div>
         </div>
 
@@ -115,18 +140,25 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
           <div className="text-xs font-medium text-slate-500 flex items-center justify-between">
             <span>
               Physical Cash Drawer
-              {data.kpis.activeCounterCode ? ` (${data.kpis.activeCounterCode})` : ''}
+              {hasCashAccess && data.kpis.activeCounterCode ? ` (${data.kpis.activeCounterCode})` : ''}
             </span>
             <Wallet className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono-num mt-1">
-            {data.kpis.activeDrawerExpectedCash !== null
+            {!hasCashAccess
+              ? 'Restricted'
+              : data.kpis.activeDrawerExpectedCash !== null
               ? formatBDT(data.kpis.activeDrawerExpectedCash)
               : 'Session Closed'}
           </div>
           <div className="text-xs text-slate-500 mt-1">
-            {data.kpis.activeCashSessionNumber || 'Open a session in Finance'}
-            {typeof data.kpis.openDrawerCount === 'number' && data.kpis.openDrawerCount > 1 && data.kpis.totalOpenDrawerExpectedCash
+            {!hasCashAccess
+              ? 'Restricted access'
+              : data.kpis.activeCashSessionNumber || 'Open a session in Finance'}
+            {hasCashAccess &&
+            typeof data.kpis.openDrawerCount === 'number' &&
+            data.kpis.openDrawerCount > 1 &&
+            data.kpis.totalOpenDrawerExpectedCash
               ? ` · ${data.kpis.openDrawerCount} open counters (${formatBDT(data.kpis.totalOpenDrawerExpectedCash)})`
               : ''}
           </div>
@@ -135,10 +167,10 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
         <div className="bg-white border border-slate-200 rounded-lg p-4">
           <div className="text-xs font-medium text-slate-500">Outstanding Receivables / Payables</div>
           <div className="text-lg font-bold text-slate-900 font-mono-num mt-1">
-            Due In: {formatBDT(data.kpis.customerDueTotal)}
+            Due In: {data.kpis.customerDueTotal !== null ? formatBDT(data.kpis.customerDueTotal) : 'Restricted'}
           </div>
           <div className="text-xs text-slate-600 font-mono-num mt-1">
-            Supplier Payable: {formatBDT(data.kpis.supplierDueTotal)}
+            Supplier Payable: {data.kpis.supplierDueTotal !== null ? formatBDT(data.kpis.supplierDueTotal) : 'Restricted'}
           </div>
         </div>
       </div>
@@ -152,13 +184,15 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
               <AlertTriangle className="w-4 h-4 text-amber-600" />
               <h2 className="text-sm font-semibold text-slate-900">Expiry & Quarantine Watch</h2>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('inventory')}
-              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
-            >
-              Manage Batches <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+            {canViewInventory && (
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
+              >
+                Manage Batches <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
@@ -216,13 +250,15 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate, canViewProfit }) =>
               <PackageX className="w-4 h-4 text-slate-600" />
               <h2 className="text-sm font-semibold text-slate-900">Low Stock Reorder Alerts</h2>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('purchases')}
-              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
-            >
-              Create Purchase <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+            {canCreatePurchase && (
+              <button
+                type="button"
+                onClick={() => onNavigate('purchases')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
+              >
+                Create Purchase <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">

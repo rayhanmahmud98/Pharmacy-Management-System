@@ -70,6 +70,10 @@ interface FinanceData {
     status: string;
     created_by_name: string;
   }>;
+  access?: {
+    cash: boolean;
+    expenses: boolean;
+  };
 }
 
 interface Props {
@@ -103,14 +107,35 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
   const expenseIdempKeyRef = useRef(newIdempotencyKey());
   const reverseExpIdempKeyRef = useRef(newIdempotencyKey());
   const currencySym = getDisplayCurrencySymbol();
+  const hasCashPermission = Boolean(
+    user.permissions['cash.open'] || user.permissions['cash.close'] || user.permissions['cash.force_close']
+  );
+  const hasExpensePermission = Boolean(
+    user.permissions['expenses.manage'] || user.permissions['expenses.reverse']
+  );
 
   async function load(sessionId?: string, counterOverride?: string) {
+    if (!hasCashPermission && !hasExpensePermission) {
+      setData({
+        currentCounter: null as unknown as string,
+        activeSummary: null,
+        openSessions: [],
+        sessions: [],
+        expenseCategories: [],
+        expenses: [],
+        access: { cash: false, expenses: false },
+      });
+      return;
+    }
     const counter = normalizeCounterCode(counterOverride ?? selectedCounter);
     const params = new URLSearchParams();
-    params.set('counterCode', counter);
-    if (sessionId) params.set('sessionId', sessionId);
-    const res = await apiFetch<FinanceData>(`/api/finance?${params.toString()}`, {
-      headers: { 'X-Counter-Id': counter },
+    if (hasCashPermission) {
+      params.set('counterCode', counter);
+      if (sessionId) params.set('sessionId', sessionId);
+    }
+    const queryStr = params.toString();
+    const res = await apiFetch<FinanceData>(`/api/finance${queryStr ? `?${queryStr}` : ''}`, {
+      headers: hasCashPermission ? { 'X-Counter-Id': counter } : undefined,
     });
     setData(res);
     if (res.activeSummary) {
@@ -253,53 +278,64 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
     }
   }
 
-  if (!data) return <div className="p-6 text-sm text-slate-500">Loading cash sessions and expenses...</div>;
+  if (!data) return <div className="p-6 text-sm text-slate-500">Loading finance data...</div>;
 
-  const active = data.activeSummary;
-  const openSessions = data.openSessions || [];
+  const canCash = hasCashPermission && (data.access?.cash ?? true);
+  const canExpenses = hasExpensePermission && (data.access?.expenses ?? true);
+  const active = canCash ? data.activeSummary : null;
+  const openSessions = canCash ? data.openSessions || [] : [];
+  const pageTitle =
+    canCash && canExpenses
+      ? 'Cash Sessions, Drawer Ledger & Expenses'
+      : canCash
+      ? 'Cash Sessions & Drawer Ledger'
+      : 'Pharmacy Expenses';
+  const pageSubtitle = canCash
+    ? 'Each counter maintains its own independent physical cash drawer. Variances on closing generate an audited variance adjustment.'
+    : 'Record and review posted pharmacy operating expenses.';
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Cash Sessions, Drawer Ledger & Expenses</h1>
-          <p className="text-xs text-slate-500">
-            Each counter maintains its own independent physical cash drawer. Variances on closing generate an audited variance adjustment.
-          </p>
+          <h1 className="text-xl font-bold text-slate-900">{pageTitle}</h1>
+          <p className="text-xs text-slate-500">{pageSubtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 text-xs">
-            <span className="text-slate-500 font-medium">This Counter:</span>
-            {['COUNTER-1', 'COUNTER-2', 'COUNTER-3'].map((c) => (
-              <button
-                key={c}
-                type="button"
-                onClick={() => switchCounter(c)}
-                className={`px-2 py-0.5 rounded font-mono-num font-semibold ${
-                  selectedCounter === c ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {c}
-              </button>
-            ))}
-            <input
-              type="text"
-              aria-label="Custom Counter ID"
-              value={customCounterInput}
-              onChange={(e) => setCustomCounterInput(e.target.value.toUpperCase())}
-              onBlur={() => {
-                if (customCounterInput.trim()) switchCounter(customCounterInput);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && customCounterInput.trim()) {
-                  e.preventDefault();
-                  switchCounter(customCounterInput);
-                }
-              }}
-              className="w-24 px-1.5 py-0.5 border border-slate-200 rounded font-mono-num text-xs"
-            />
-          </div>
-          {user.permissions['expenses.manage'] && (
+          {canCash && (
+            <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 text-xs">
+              <span className="text-slate-500 font-medium">This Counter:</span>
+              {['COUNTER-1', 'COUNTER-2', 'COUNTER-3'].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => switchCounter(c)}
+                  className={`px-2 py-0.5 rounded font-mono-num font-semibold ${
+                    selectedCounter === c ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {c}
+                </button>
+              ))}
+              <input
+                type="text"
+                aria-label="Custom Counter ID"
+                value={customCounterInput}
+                onChange={(e) => setCustomCounterInput(e.target.value.toUpperCase())}
+                onBlur={() => {
+                  if (customCounterInput.trim()) switchCounter(customCounterInput);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && customCounterInput.trim()) {
+                    e.preventDefault();
+                    switchCounter(customCounterInput);
+                  }
+                }}
+                className="w-24 px-1.5 py-0.5 border border-slate-200 rounded font-mono-num text-xs"
+              />
+            </div>
+          )}
+          {canExpenses && user.permissions['expenses.manage'] && (
             <button
               type="button"
               onClick={() => {
@@ -317,7 +353,7 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
       {error && <div className="p-3 bg-red-50 border border-red-200 text-red-800 rounded-md text-xs">{error}</div>}
       {notice && <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-md text-xs">{notice}</div>}
 
-      {openSessions.length > 0 && (
+      {canCash && openSessions.length > 0 && (
         <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-2">
           <div className="text-xs font-semibold text-slate-700">
             Active Open Counter Drawers ({openSessions.length})
@@ -355,6 +391,7 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
       )}
 
       {/* Active Cash Session Panel */}
+      {canCash && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
           {active ? (
@@ -526,9 +563,12 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
           </div>
         </div>
       </div>
+      )}
 
       {/* Session History & Expenses */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      {(canCash || canExpenses) && (
+      <div className={`grid grid-cols-1 ${canCash && canExpenses ? 'lg:grid-cols-2' : ''} gap-5`}>
+        {canCash && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 font-semibold text-sm text-slate-900">
             Cash Session History
@@ -562,7 +602,9 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
             </table>
           </div>
         </div>
+        )}
 
+        {canExpenses && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 font-semibold text-sm text-slate-900">
             Posted Expenses
@@ -612,9 +654,11 @@ export const FinancePage: React.FC<Props> = ({ user }) => {
             </table>
           </div>
         </div>
+        )}
       </div>
+      )}
 
-      {showExpenseModal && (
+      {canExpenses && showExpenseModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form onSubmit={handleCreateExpense} className="bg-white border border-slate-200 rounded-lg w-full max-w-md p-6 space-y-3">
             <h3 className="text-base font-bold text-slate-900">Record Pharmacy Expense</h3>

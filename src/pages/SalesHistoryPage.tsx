@@ -18,7 +18,7 @@ interface SalesReturnRecord {
   customer_name: string;
   return_date: string;
   total_refund_value: string;
-  total_cogs_reversed: string;
+  total_cogs_reversed?: string;
   settlement_type: string;
   reason: string;
   created_by_name: string;
@@ -28,7 +28,7 @@ interface SalesReturnRecord {
     batch_number: string;
     qty_base: string;
     disposition: string;
-    cogs_reversed: string;
+    cogs_reversed?: string;
     refund_line_total: string;
   }>;
 }
@@ -39,6 +39,7 @@ interface Props {
 }
 
 export const SalesHistoryPage: React.FC<Props> = ({ user, settings }) => {
+  const canViewProfit = Boolean(user.permissions['reports.profit']);
   const [sales, setSales] = useState<SaleRecord[]>([]);
   const [returns, setReturns] = useState<SalesReturnRecord[]>([]);
   const [search, setSearch] = useState('');
@@ -104,7 +105,7 @@ export const SalesHistoryPage: React.FC<Props> = ({ user, settings }) => {
     submitLockRef.current = true;
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ returnNumber: string; totalRefundValue: string; totalCogsReversed: string }>(
+      const res = await apiFetch<{ returnNumber: string; totalRefundValue: string; totalCogsReversed?: string }>(
         '/api/sales-returns',
         {
           method: 'POST',
@@ -118,8 +119,12 @@ export const SalesHistoryPage: React.FC<Props> = ({ user, settings }) => {
         }
       );
       returnIdempKeyRef.current = newIdempotencyKey();
+      const cogsSuffix =
+        canViewProfit && res.totalCogsReversed !== undefined
+          ? ` · COGS reversed ${formatBDT(res.totalCogsReversed)}`
+          : '';
       setNotice(
-        `Sales Return ${res.returnNumber} processed (${formatBDT(res.totalRefundValue)} · COGS reversed ${formatBDT(res.totalCogsReversed)}).`
+        `Sales Return ${res.returnNumber} processed (${formatBDT(res.totalRefundValue)}${cogsSuffix}).`
       );
       setReturnTarget(null);
       await load();
@@ -279,7 +284,7 @@ export const SalesHistoryPage: React.FC<Props> = ({ user, settings }) => {
                 <th className="text-left px-4 py-2.5 font-medium">Original Invoice</th>
                 <th className="text-left px-4 py-2.5 font-medium">Items &amp; Disposition</th>
                 <th className="text-right px-4 py-2.5 font-medium">Refund Value</th>
-                <th className="text-right px-4 py-2.5 font-medium">COGS Reversed</th>
+                {canViewProfit && <th className="text-right px-4 py-2.5 font-medium">COGS Reversed</th>}
                 <th className="text-left px-4 py-2.5 font-medium">Reason</th>
               </tr>
             </thead>
@@ -298,13 +303,17 @@ export const SalesHistoryPage: React.FC<Props> = ({ user, settings }) => {
                     ))}
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono-num font-semibold">{formatBDT(r.total_refund_value)}</td>
-                  <td className="px-4 py-2.5 text-right font-mono-num text-slate-600">{formatBDT(r.total_cogs_reversed)}</td>
+                  {canViewProfit && (
+                    <td className="px-4 py-2.5 text-right font-mono-num text-slate-600">
+                      {r.total_cogs_reversed !== undefined ? formatBDT(r.total_cogs_reversed) : 'Restricted'}
+                    </td>
+                  )}
                   <td className="px-4 py-2.5 text-slate-600">{r.reason}</td>
                 </tr>
               ))}
               {returns.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">No sales returns processed yet.</td>
+                  <td colSpan={canViewProfit ? 6 : 5} className="px-4 py-8 text-center text-slate-500">No sales returns processed yet.</td>
                 </tr>
               )}
             </tbody>

@@ -172,7 +172,7 @@ export async function createPurchase(
 
       if (input.status === 'RECEIVED') {
         await tx.execute('SELECT pg_advisory_xact_lock(hashtext($1))', [
-          `batch:${l.med.id}:${l.batchNumber.trim()}:${l.expiryDate}`,
+          `batch:${l.med.id}:${l.batchNumber.trim().toLowerCase()}:${l.expiryDate}`,
         ]);
         const existingBatch = await tx.queryOne<{
           id: string;
@@ -181,7 +181,7 @@ export async function createPurchase(
           initial_qty_base: string;
           purchase_cost_per_base: string;
         }>(
-          'SELECT id, status, current_qty_base, initial_qty_base, purchase_cost_per_base FROM batches WHERE medicine_id = $1 AND batch_number = $2 AND expiry_date = $3 FOR UPDATE',
+          'SELECT id, status, current_qty_base, initial_qty_base, purchase_cost_per_base FROM batches WHERE medicine_id = $1 AND LOWER(batch_number) = LOWER($2) AND expiry_date = $3 FOR UPDATE',
           [l.med.id, l.batchNumber.trim(), l.expiryDate]
         );
 
@@ -435,7 +435,9 @@ export async function receiveDraftPurchase(
       ]))!;
       const costPerBase = roundCost6(d(l.line_total).div(d(l.qty_base)));
 
-      await tx.execute('SELECT pg_advisory_xact_lock(hashtext($1))', [`batch:${l.medicine_id}:${l.batch_number}:${l.expiry_date}`]);
+      await tx.execute('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `batch:${l.medicine_id}:${l.batch_number.trim().toLowerCase()}:${l.expiry_date}`,
+      ]);
       const existingBatch = await tx.queryOne<{
         id: string;
         status: string;
@@ -443,8 +445,8 @@ export async function receiveDraftPurchase(
         initial_qty_base: string;
         purchase_cost_per_base: string;
       }>(
-        'SELECT id, status, current_qty_base, initial_qty_base, purchase_cost_per_base FROM batches WHERE medicine_id = $1 AND batch_number = $2 AND expiry_date = $3 FOR UPDATE',
-        [l.medicine_id, l.batch_number, l.expiry_date]
+        'SELECT id, status, current_qty_base, initial_qty_base, purchase_cost_per_base FROM batches WHERE medicine_id = $1 AND LOWER(batch_number) = LOWER($2) AND expiry_date = $3 FOR UPDATE',
+        [l.medicine_id, l.batch_number.trim(), l.expiry_date]
       );
 
       let batchId: string;
@@ -627,6 +629,9 @@ export async function createPurchaseReturn(
 ) {
   if (!input.reason?.trim()) throw new Error('Return reason is required');
   if (!input.lines?.length) throw new Error('At least one return line is required');
+  if (!['SUPPLIER_CREDIT', 'CASH_REFUND', 'BANK_REFUND'].includes(input.settlementType)) {
+    throw new Error('Invalid purchase return settlement type');
+  }
 
   for (const item of input.lines) {
     validateQuantityInput(item.qtyBase ?? '0', 'Return quantity', { allowZero: true });

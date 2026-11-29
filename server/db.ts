@@ -20,9 +20,10 @@ export const DATA_DIR = process.env.PHARMACY_DATA_DIR
   : path.resolve(process.cwd(), 'data');
 export const SQLITE_LEGACY_PATH = path.join(DATA_DIR, 'pharmacy.db');
 export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+export const RESTORE_STAGING_DIR = path.join(DATA_DIR, 'restore-staging');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 
-for (const dir of [DATA_DIR, BACKUP_DIR, UPLOAD_DIR]) {
+for (const dir of [DATA_DIR, BACKUP_DIR, RESTORE_STAGING_DIR, UPLOAD_DIR]) {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -155,8 +156,8 @@ export function getRawPool(): pg.Pool {
   return _pool;
 }
 
-export async function ensureDbReady(): Promise<void> {
-  if (_maintenanceRestoreInProgress) {
+export async function ensureDbReady(allowDuringMaintenance = false): Promise<void> {
+  if (_maintenanceRestoreInProgress && !allowDuringMaintenance) {
     throw createMaintenanceError();
   }
   if (_initPromise) return _initPromise;
@@ -209,7 +210,15 @@ export async function ensureDbReady(): Promise<void> {
 }
 
 export async function getDb(): Promise<DbExecutor> {
-  await ensureDbReady();
+  await ensureDbReady(false);
+  if (_maintenanceRestoreInProgress) {
+    throw createMaintenanceError();
+  }
+  return createExecutorFromQueryable(getRawPool());
+}
+
+export async function getMaintenanceDb(): Promise<DbExecutor> {
+  await ensureDbReady(true);
   return createExecutorFromQueryable(getRawPool());
 }
 
@@ -404,9 +413,14 @@ export async function generateSequentialCode(
  */
 export async function withTransaction<T>(
   fn: (tx: DbExecutor) => Promise<T> | T,
-  existingTx?: DbExecutor
+  existingTx?: DbExecutor,
+  options?: { allowDuringMaintenance?: boolean }
 ): Promise<T> {
-  await ensureDbReady();
+  const allowDuringMaintenance = Boolean(options?.allowDuringMaintenance);
+  await ensureDbReady(allowDuringMaintenance);
+  if (_maintenanceRestoreInProgress && !allowDuringMaintenance) {
+    throw createMaintenanceError();
+  }
 
   if (existingTx) {
     const internal = existingTx as InternalExecutor;
@@ -451,6 +465,10 @@ export async function withTransaction<T>(
   }
 }
 
+export async function withMaintenanceTransaction<T>(fn: (tx: DbExecutor) => Promise<T> | T): Promise<T> {
+  return withTransaction(fn, undefined, { allowDuringMaintenance: true });
+}
+
 export function sanitizeHttpError(err: unknown): { status: number; message: string } {
   const anyErr = err as { code?: string; constraint?: string; message?: string; statusCode?: number };
   if (anyErr?.code) {
@@ -476,6 +494,12 @@ export function sanitizeHttpError(err: unknown): { status: number; message: stri
         }
         if (c.includes('medicine_units')) {
           return { status: 409, message: 'This unit name already exists for the selected medicine.' };
+        }
+        if (c.includes('uq_medicines_barcode') || c.includes('barcode')) {
+          return { status: 409, message: 'A medicine with this barcode already exists.' };
+        }
+        if (c.includes('uq_medicines_code') || c.includes('medicine_code')) {
+          return { status: 409, message: 'A medicine with this medicine code already exists.' };
         }
         if (c.includes('batches')) {
           return { status: 409, message: 'Batch with this number and expiry date already exists for this medicine.' };
@@ -1037,6 +1061,37 @@ export async function initSchema(db: DbExecutor): Promise<void> {
     -- Concurrency & uniqueness constraints (independent open cash session per POS counter)
     DROP INDEX IF EXISTS uq_cash_sessions_single_open;
     CREATE UNIQUE INDEX IF NOT EXISTS uq_cash_sessions_open_per_counter ON cash_sessions (counter_code) WHERE status = 'OPEN';
+
+    -- Case-insensitive unique indexes on non-empty barcodes, medicine codes, and batch numbers
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM medicines WHERE barcode != '' GROUP BY LOWER(barcode) HAVING COUNT(*) > 1
+      ) THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_medicines_barcode_lower
+          ON medicines (LOWER(barcode)) WHERE barcode != '';
+      ELSE
+        RAISE WARNING 'Skipped uq_medicines_barcode_lower due to pre-existing duplicate barcodes';
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM medicines WHERE medicine_code != '' GROUP BY LOWER(medicine_code) HAVING COUNT(*) > 1
+      ) THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_medicines_code_lower
+          ON medicines (LOWER(medicine_code)) WHERE medicine_code != '';
+      ELSE
+        RAISE WARNING 'Skipped uq_medicines_code_lower due to pre-existing duplicate medicine codes';
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM batches GROUP BY medicine_id, LOWER(batch_number), expiry_date HAVING COUNT(*) > 1
+      ) THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_batches_med_batch_lower_exp
+          ON batches (medicine_id, LOWER(batch_number), expiry_date);
+      ELSE
+        RAISE WARNING 'Skipped uq_batches_med_batch_lower_exp due to pre-existing case-colliding batches';
+      END IF;
+    END $$;
 
     -- Operational query indexes
     CREATE INDEX IF NOT EXISTS idx_medicines_brand ON medicines(brand_name);

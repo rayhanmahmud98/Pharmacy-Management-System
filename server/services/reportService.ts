@@ -184,8 +184,14 @@ export async function getComprehensiveReport(filters: {
   supplierId?: string;
   customerId?: string;
   userId?: string;
+  includeProfit?: boolean;
+  includePurchases?: boolean;
+  includeExpenses?: boolean;
 }) {
   const db = await getDb();
+  const includeProfit = filters.includeProfit !== false;
+  const includePurchases = filters.includePurchases ?? includeProfit;
+  const includeExpenses = filters.includeExpenses ?? includeProfit;
   const today = todayDate();
   const fromDate = filters.fromDate || today.slice(0, 8) + '01';
   const toDate = filters.toDate || today;
@@ -234,6 +240,27 @@ export async function getComprehensiveReport(filters: {
     lineExtra += ` AND s.created_by = $${lineParams.length}`;
   }
 
+  const saleSelectCols = includeProfit
+    ? `s.*, COALESCE(c.name, 'Walk-in Customer') AS customer_name, u.full_name AS cashier_name`
+    : `s.id, s.invoice_number, s.customer_id, s.sale_date, s.status, s.gross_subtotal, s.line_discount_total,
+       s.invoice_discount, s.net_total, s.paid_amount, s.due_amount, s.advance_applied, s.notes,
+       s.created_by, s.reversed_by, s.reversed_at, s.reversal_reason, s.created_at,
+       COALESCE(c.name, 'Walk-in Customer') AS customer_name, u.full_name AS cashier_name`;
+
+  const returnSelectCols = includeProfit
+    ? 'sr.total_refund_value, sr.total_cogs_reversed'
+    : 'sr.total_refund_value';
+
+  const saleLineSelectCols = includeProfit
+    ? `m.id, m.brand_name, m.generic_name, m.base_unit_name, COALESCE(c.name, 'Uncategorized') AS category_name,
+       sl.qty_base, sl.line_total, sl.cogs_total`
+    : `m.id, m.brand_name, m.generic_name, m.base_unit_name, COALESCE(c.name, 'Uncategorized') AS category_name,
+       sl.qty_base, sl.line_total`;
+
+  const batchSelectCols = includeProfit
+    ? 'medicine_id, current_qty_base, purchase_cost_per_base, selling_price_per_base'
+    : 'medicine_id, current_qty_base, selling_price_per_base';
+
   const [
     salesRows,
     returnRows,
@@ -245,7 +272,7 @@ export async function getComprehensiveReport(filters: {
     expensesRows,
   ] = await Promise.all([
     db.query<Record<string, unknown>>(
-      `SELECT s.*, COALESCE(c.name, 'Walk-in Customer') AS customer_name, u.full_name AS cashier_name
+      `SELECT ${saleSelectCols}
        FROM sales s
        LEFT JOIN customers c ON c.id = s.customer_id
        JOIN users u ON u.id = s.created_by
@@ -253,8 +280,8 @@ export async function getComprehensiveReport(filters: {
        ORDER BY s.created_at DESC`,
       saleParams
     ),
-    db.query<{ total_refund_value: string; total_cogs_reversed: string }>(
-      `SELECT sr.total_refund_value, sr.total_cogs_reversed
+    db.query<{ total_refund_value: string; total_cogs_reversed?: string }>(
+      `SELECT ${returnSelectCols}
        FROM sales_returns sr
        WHERE sr.return_date >= $1 AND sr.return_date <= $2 ${retExtra}`,
       retParams
@@ -267,10 +294,9 @@ export async function getComprehensiveReport(filters: {
       category_name: string;
       qty_base: string;
       line_total: string;
-      cogs_total: string;
+      cogs_total?: string;
     }>(
-      `SELECT m.id, m.brand_name, m.generic_name, m.base_unit_name, COALESCE(c.name, 'Uncategorized') AS category_name,
-              sl.qty_base, sl.line_total, sl.cogs_total
+      `SELECT ${saleLineSelectCols}
        FROM sale_lines sl
        JOIN sales s ON s.id = sl.sale_id
        JOIN medicines m ON m.id = sl.medicine_id
@@ -278,15 +304,17 @@ export async function getComprehensiveReport(filters: {
        WHERE s.status = 'COMPLETED' AND s.sale_date >= $1 AND s.sale_date <= $2 ${lineExtra}`,
       lineParams
     ),
-    db.query<Record<string, unknown>>(
-      `SELECT p.*, s.name AS supplier_name, u.full_name AS created_by_name
-       FROM purchases p
-       JOIN suppliers s ON s.id = p.supplier_id
-       JOIN users u ON u.id = p.created_by
-       WHERE p.purchase_date >= $1 AND p.purchase_date <= $2 ${purExtra}
-       ORDER BY p.created_at DESC`,
-      purParams
-    ),
+    includePurchases
+      ? db.query<Record<string, unknown>>(
+          `SELECT p.*, s.name AS supplier_name, u.full_name AS created_by_name
+           FROM purchases p
+           JOIN suppliers s ON s.id = p.supplier_id
+           JOIN users u ON u.id = p.created_by
+           WHERE p.purchase_date >= $1 AND p.purchase_date <= $2 ${purExtra}
+           ORDER BY p.created_at DESC`,
+          purParams
+        )
+      : Promise.resolve([] as Array<Record<string, unknown>>),
     db.query<{ method: string; direction: string; amount: string }>(
       `SELECT method, direction, amount
        FROM payments
@@ -301,20 +329,20 @@ export async function getComprehensiveReport(filters: {
     db.query<{
       medicine_id: string;
       current_qty_base: string;
-      purchase_cost_per_base: string;
+      purchase_cost_per_base?: string;
       selling_price_per_base: string;
-    }>("SELECT medicine_id, current_qty_base, purchase_cost_per_base, selling_price_per_base FROM batches WHERE status = 'ACTIVE' AND expiry_date > $1", [
-      today,
-    ]),
-    db.query<Record<string, unknown>>(
-      `SELECT e.*, ec.name AS category_name, u.full_name AS user_name
-       FROM expenses e
-       JOIN expense_categories ec ON ec.id = e.category_id
-       JOIN users u ON u.id = e.created_by
-       WHERE e.expense_date >= $1 AND e.expense_date <= $2
-       ORDER BY e.expense_date DESC`,
-      [fromDate, toDate]
-    ),
+    }>(`SELECT ${batchSelectCols} FROM batches WHERE status = 'ACTIVE' AND expiry_date > $1`, [today]),
+    includeExpenses
+      ? db.query<Record<string, unknown>>(
+          `SELECT e.*, ec.name AS category_name, u.full_name AS user_name
+           FROM expenses e
+           JOIN expense_categories ec ON ec.id = e.category_id
+           JOIN users u ON u.id = e.created_by
+           WHERE e.expense_date >= $1 AND e.expense_date <= $2
+           ORDER BY e.expense_date DESC`,
+          [fromDate, toDate]
+        )
+      : Promise.resolve([] as Array<Record<string, unknown>>),
   ]);
 
   const completedSales = salesRows.filter((s) => s.status === 'COMPLETED');
@@ -327,19 +355,23 @@ export async function getComprehensiveReport(filters: {
     grossSales = grossSales.add(d(String(s.gross_subtotal)));
     totalDiscount = totalDiscount.add(d(String(s.line_discount_total))).add(d(String(s.invoice_discount)));
     netSales = netSales.add(d(String(s.net_total)));
-    totalCogs = totalCogs.add(d(String(s.total_cogs)));
+    if (includeProfit) {
+      totalCogs = totalCogs.add(d(String(s.total_cogs)));
+    }
   }
 
   let totalRefunds = new Decimal(0);
   let totalCogsRev = new Decimal(0);
   for (const r of returnRows) {
     totalRefunds = totalRefunds.add(d(r.total_refund_value));
-    totalCogsRev = totalCogsRev.add(d(r.total_cogs_reversed));
+    if (includeProfit && r.total_cogs_reversed !== undefined) {
+      totalCogsRev = totalCogsRev.add(d(r.total_cogs_reversed));
+    }
   }
 
-  const netCogs = roundMoney(totalCogs.sub(totalCogsRev));
+  const netCogs = includeProfit ? roundMoney(totalCogs.sub(totalCogsRev)) : new Decimal(0);
   const netSalesAfterReturns = roundMoney(netSales.sub(totalRefunds));
-  const grossProfit = roundMoney(netSalesAfterReturns.sub(netCogs));
+  const grossProfit = includeProfit ? roundMoney(netSalesAfterReturns.sub(netCogs)) : new Decimal(0);
 
   const salesByMedMap = new Map<
     string,
@@ -367,21 +399,25 @@ export async function getComprehensiveReport(filters: {
     };
     existing.qty = existing.qty.add(d(row.qty_base));
     existing.revenue = existing.revenue.add(d(row.line_total));
-    existing.cogs = existing.cogs.add(d(row.cogs_total));
+    if (includeProfit && row.cogs_total !== undefined) {
+      existing.cogs = existing.cogs.add(d(row.cogs_total));
+    }
     salesByMedMap.set(row.id, existing);
   }
   const salesByMedicine = Array.from(salesByMedMap.values())
     .sort((a, b) => b.revenue.cmp(a.revenue))
-    .map((m) => ({
-      id: m.id,
-      brand_name: m.brand_name,
-      generic_name: m.generic_name,
-      base_unit_name: m.base_unit_name,
-      category_name: m.category_name,
-      total_qty_base: roundQty(m.qty).toNumber(),
-      total_revenue: roundMoney(m.revenue).toNumber(),
-      total_cogs: roundMoney(m.cogs).toNumber(),
-    }));
+    .map((m) => {
+      const baseItem = {
+        id: m.id,
+        brand_name: m.brand_name,
+        generic_name: m.generic_name,
+        base_unit_name: m.base_unit_name,
+        category_name: m.category_name,
+        total_qty_base: roundQty(m.qty).toNumber(),
+        total_revenue: roundMoney(m.revenue).toNumber(),
+      };
+      return includeProfit ? { ...baseItem, total_cogs: roundMoney(m.cogs).toNumber() } : baseItem;
+    });
 
   const collectionsMap = new Map<string, { inflow: Decimal; outflow: Decimal }>();
   for (const p of paymentRows) {
@@ -402,7 +438,9 @@ export async function getComprehensiveReport(filters: {
     if (q.lte(0)) continue;
     const cur = valMap.get(b.medicine_id) || { qty: new Decimal(0), cost: new Decimal(0), retail: new Decimal(0) };
     cur.qty = cur.qty.add(q);
-    cur.cost = cur.cost.add(q.mul(d(b.purchase_cost_per_base)));
+    if (includeProfit && b.purchase_cost_per_base !== undefined) {
+      cur.cost = cur.cost.add(q.mul(d(b.purchase_cost_per_base)));
+    }
     cur.retail = cur.retail.add(q.mul(d(b.selling_price_per_base)));
     valMap.set(b.medicine_id, cur);
   }
@@ -411,41 +449,53 @@ export async function getComprehensiveReport(filters: {
     .map((m) => {
       const v = valMap.get(m.id) || { qty: new Decimal(0), cost: new Decimal(0), retail: new Decimal(0) };
       const sold = salesByMedMap.get(m.id)?.qty || new Decimal(0);
-      return {
+      const baseVal = {
         id: m.id,
         brand_name: m.brand_name,
         strength: m.strength,
         base_unit_name: m.base_unit_name,
         sellable_qty: roundQty(v.qty).toNumber(),
-        cost_valuation: roundMoney(v.cost).toNumber(),
         retail_valuation: roundMoney(v.retail).toNumber(),
         sold_in_period: roundQty(sold).toNumber(),
       };
+      return includeProfit ? { ...baseVal, cost_valuation: roundMoney(v.cost).toNumber() } : baseVal;
     })
-    .sort((a, b) => b.cost_valuation - a.cost_valuation);
+    .sort((a, b) =>
+      includeProfit
+        ? ((b as { cost_valuation?: number }).cost_valuation ?? 0) -
+          ((a as { cost_valuation?: number }).cost_valuation ?? 0)
+        : b.retail_valuation - a.retail_valuation
+    );
 
   let postedExpenses = new Decimal(0);
-  for (const e of expensesRows) {
-    if (e.status === 'POSTED') {
-      postedExpenses = postedExpenses.add(d(String(e.amount)));
+  if (includeExpenses) {
+    for (const e of expensesRows) {
+      if (e.status === 'POSTED') {
+        postedExpenses = postedExpenses.add(d(String(e.amount)));
+      }
     }
   }
-  const netProfit = roundMoney(grossProfit.sub(postedExpenses));
+  const netProfit = includeProfit ? roundMoney(grossProfit.sub(postedExpenses)) : new Decimal(0);
 
   return {
     filters: { fromDate, toDate },
+    access: {
+      profit: includeProfit,
+      purchases: includePurchases,
+      expenses: includeExpenses,
+    },
     profitSummary: {
       grossSales: roundMoney(grossSales).toFixed(2),
       totalDiscount: roundMoney(totalDiscount).toFixed(2),
       netSales: roundMoney(netSales).toFixed(2),
       salesReturns: roundMoney(totalRefunds).toFixed(2),
       netSalesAfterReturns: netSalesAfterReturns.toFixed(2),
-      cogs: roundMoney(totalCogs).toFixed(2),
-      cogsReversedOnReturns: roundMoney(totalCogsRev).toFixed(2),
-      netCogs: netCogs.toFixed(2),
-      grossProfit: grossProfit.toFixed(2),
-      totalExpenses: roundMoney(postedExpenses).toFixed(2),
-      netProfit: netProfit.toFixed(2),
+      cogs: includeProfit ? roundMoney(totalCogs).toFixed(2) : 'RESTRICTED',
+      cogsReversedOnReturns: includeProfit ? roundMoney(totalCogsRev).toFixed(2) : 'RESTRICTED',
+      netCogs: includeProfit ? netCogs.toFixed(2) : 'RESTRICTED',
+      grossProfit: includeProfit ? grossProfit.toFixed(2) : 'RESTRICTED',
+      totalExpenses: includeExpenses ? roundMoney(postedExpenses).toFixed(2) : 'RESTRICTED',
+      netProfit: includeProfit ? netProfit.toFixed(2) : 'RESTRICTED',
     },
     salesRows,
     salesByMedicine,
@@ -456,14 +506,55 @@ export async function getComprehensiveReport(filters: {
   };
 }
 
-export async function exportReportToExcelBuffer(filters: { fromDate?: string; toDate?: string }): Promise<Buffer> {
-  const report = await getComprehensiveReport(filters);
-  return writeSheetsToXlsxBuffer([
-    { name: 'Profit_Summary', rows: [report.profitSummary as unknown as Record<string, unknown>] },
+export async function exportReportToExcelBuffer(filters: {
+  fromDate?: string;
+  toDate?: string;
+  includeProfit?: boolean;
+  includePurchases?: boolean;
+  includeExpenses?: boolean;
+}): Promise<Buffer> {
+  const includeProfit = filters.includeProfit !== false;
+  const includePurchases = filters.includePurchases ?? includeProfit;
+  const includeExpenses = filters.includeExpenses ?? includeProfit;
+  const report = await getComprehensiveReport({
+    ...filters,
+    includeProfit,
+    includePurchases,
+    includeExpenses,
+  });
+
+  const sheets: Array<{ name: string; rows: Array<Record<string, unknown>> }> = [];
+  if (includeProfit) {
+    sheets.push({
+      name: 'Profit_Summary',
+      rows: [report.profitSummary as unknown as Record<string, unknown>],
+    });
+  } else {
+    const salesSummary: Record<string, unknown> = {
+      grossSales: report.profitSummary.grossSales,
+      totalDiscount: report.profitSummary.totalDiscount,
+      netSales: report.profitSummary.netSales,
+      salesReturns: report.profitSummary.salesReturns,
+      netSalesAfterReturns: report.profitSummary.netSalesAfterReturns,
+    };
+    if (includeExpenses) {
+      salesSummary.totalExpenses = report.profitSummary.totalExpenses;
+    }
+    sheets.push({ name: 'Sales_Summary', rows: [salesSummary] });
+  }
+
+  sheets.push(
     { name: 'Sales_Ledger', rows: report.salesRows as Array<Record<string, unknown>> },
     { name: 'Sales_By_Medicine', rows: report.salesByMedicine as Array<Record<string, unknown>> },
-    { name: 'Inventory_Valuation', rows: report.inventoryValuation as Array<Record<string, unknown>> },
-    { name: 'Purchases', rows: report.purchaseRows as Array<Record<string, unknown>> },
-    { name: 'Expenses', rows: report.expensesRows as Array<Record<string, unknown>> },
-  ]);
+    { name: 'Inventory_Valuation', rows: report.inventoryValuation as Array<Record<string, unknown>> }
+  );
+
+  if (includePurchases) {
+    sheets.push({ name: 'Purchases', rows: report.purchaseRows as Array<Record<string, unknown>> });
+  }
+  if (includeExpenses) {
+    sheets.push({ name: 'Expenses', rows: report.expensesRows as Array<Record<string, unknown>> });
+  }
+
+  return writeSheetsToXlsxBuffer(sheets);
 }

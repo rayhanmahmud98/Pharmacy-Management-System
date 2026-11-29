@@ -47,10 +47,13 @@ await withAdminPgClient(async (client) => {
 process.env.PGDATABASE = testDbName;
 
 const {
+  BACKUP_DIR,
+  RESTORE_STAGING_DIR,
   getDb,
   closeDb,
   checkDbHealth,
   generateDocNumber,
+  isDbMaintenanceMode,
   sanitizeHttpError,
   setDbMaintenanceMode,
   withTransaction,
@@ -94,6 +97,10 @@ const {
 const {
   buildMedicineImportTemplateBuffer,
   createVerifiedBackup,
+  ensureDailyAutoBackup,
+  getAutoBackupHour,
+  isAutoBackupEnabled,
+  isBackupRestoreInProgress,
   parseAndValidateExcelImport,
   executeExcelImport,
   restoreFromBackup,
@@ -1938,7 +1945,7 @@ test('EXCELJS SECURITY & WORKFLOW: template, multi-sheet export, audit export, m
   assert.ok(mixedPreview[0].errors.some((e) => e.includes('opening_qty_base')));
   assert.ok(mixedPreview[0].errors.some((e) => e.includes('selling_price_per_base')));
   assert.ok(mixedPreview[1].errors.some((e) => e.includes('YYYY-MM-DD')));
-  await assert.rejects(() => executeExcelImport(admin, mixedPreview), /validation errors/i);
+  await assert.rejects(() => executeExcelImport(admin, mixedPreview), /failed server validation|validation errors/i);
 
   // 9. HTTP RBAC permission checks & clean 400 error handling on malformed payloads
   const roleRow = (await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE name = 'POS Cashier'"))!;
@@ -2677,5 +2684,1950 @@ test('PHASE 6 TASK 13 & 14: Isolated full working-day 3-counter pharmacy simulat
   }
 });
 
+test('SECURITY & INTEGRITY REMEDIATION (H-01..H-04): Finance RBAC + Dashboard Redaction, Backup Path Confinement, Duplicate/Concurrent Purchase Returns, and Authoritative Excel Import Validation', async () => {
+  const db = await getDb();
+  const adminRow = (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+  const admin = (await loadAuthUserById(adminRow.id))!;
+  const sup = (await db.queryOne<{ id: string }>("SELECT id FROM suppliers WHERE code = 'SUP-001'"))!;
 
+  // --- H-01: GET /api/finance authorization + immediate revocation + GET /api/dashboard redaction ---
+  const invRoleId = crypto.randomUUID();
+  const invUserId = crypto.randomUUID();
+  const cashierRole = (await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE name = 'POS Cashier'"))!;
+  const revokableCashierId = crypto.randomUUID();
+  const ts = new Date().toISOString();
+
+  await db.execute(
+    'INSERT INTO roles (id, name, description, is_system, created_at) VALUES ($1, $2, $3, FALSE, $4)',
+    [invRoleId, 'StockClerkNoFinance', 'Inventory view only', ts]
+  );
+  await db.execute('INSERT INTO role_permissions (role_id, permission_code) VALUES ($1, $2), ($1, $3)', [
+    invRoleId,
+    'medicines.view',
+    'inventory.view',
+  ]);
+  await db.execute(
+    `INSERT INTO users (id, username, full_name, password_hash, role_id, is_super_admin, is_active, must_change_password, created_at, updated_at)
+     VALUES ($1, 'h01_stock_only', 'Stock Only User', $3, $4, FALSE, TRUE, FALSE, $5, $6),
+            ($2, 'h01_revokable_cashier', 'Revokable Cashier', $3, $7, FALSE, TRUE, FALSE, $5, $6)`,
+    [invUserId, revokableCashierId, hashPassword('SecTest@123'), invRoleId, ts, ts, cashierRole.id]
+  );
+
+  const app = express();
+  app.use(express.json({ limit: '12mb' }));
+  app.use(cookieParser());
+  app.use(resolveSessionMiddleware);
+  app.use('/api', buildApiRouter());
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    const sanitized = sanitizeHttpError(err);
+    if (req.path.startsWith('/api')) {
+      res.status(sanitized.status).json({ error: sanitized.message });
+      return;
+    }
+    res.status(sanitized.status).type('text/plain').send(sanitized.message);
+  });
+
+  const srv = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = srv.address() as import('node:net').AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const login = async (username: string, password: string) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest' },
+        body: JSON.stringify({ username, password }),
+      });
+      assert.equal(r.status, 200);
+      return r.headers.get('set-cookie')!.split(';')[0];
+    };
+
+    // Unauthenticated /api/finance -> 401
+    const unauthFin = await fetch(`${baseUrl}/api/finance`);
+    assert.equal(unauthFin.status, 401);
+
+    const [adminCookie, stockCookie, revCashierCookie] = await Promise.all([
+      login('admin', 'Admin@NewStrong99!'),
+      login('h01_stock_only', 'SecTest@123'),
+      login('h01_revokable_cashier', 'SecTest@123'),
+    ]);
+
+    // User lacking all finance permissions -> 403 on GET /api/finance
+    const stockFin = await fetch(`${baseUrl}/api/finance`, { headers: { Cookie: stockCookie } });
+    assert.equal(stockFin.status, 403);
+
+    // Dashboard for Stock-Only user redacts profit, cash, expense, and due figures
+    const stockDash = await fetch(`${baseUrl}/api/dashboard`, { headers: { Cookie: stockCookie } });
+    assert.equal(stockDash.status, 200);
+    const stockDashBody = (await stockDash.json()) as {
+      kpis: {
+        todayGrossProfit: unknown;
+        todayExpenses: unknown;
+        todayNetSales: unknown;
+        activeDrawerExpectedCash: unknown;
+        customerDueTotal: unknown;
+        supplierDueTotal: unknown;
+        openDrawers: unknown[];
+      };
+    };
+    assert.equal(stockDashBody.kpis.todayGrossProfit, null);
+    assert.equal(stockDashBody.kpis.todayExpenses, null);
+    assert.equal(stockDashBody.kpis.todayNetSales, null);
+    assert.equal(stockDashBody.kpis.activeDrawerExpectedCash, null);
+    assert.equal(stockDashBody.kpis.customerDueTotal, null);
+    assert.equal(stockDashBody.kpis.supplierDueTotal, null);
+    assert.equal(stockDashBody.kpis.openDrawers.length, 0);
+
+    // Super Admin sees full Dashboard numbers
+    const adminDash = await fetch(`${baseUrl}/api/dashboard`, { headers: { Cookie: adminCookie } });
+    assert.equal(adminDash.status, 200);
+    const adminDashBody = (await adminDash.json()) as { kpis: { todayGrossProfit: unknown } };
+    assert.notEqual(adminDashBody.kpis.todayGrossProfit, null);
+
+    // Cashier initially has cash.open/cash.close -> 200 on GET /api/finance
+    const cashFinOk = await fetch(`${baseUrl}/api/finance`, { headers: { Cookie: revCashierCookie } });
+    assert.equal(cashFinOk.status, 200);
+
+    // Deny cash.open and cash.close live in DB -> immediate 403 on same session
+    await db.execute(
+      `INSERT INTO user_permission_overrides (user_id, permission_code, effect, updated_at)
+       VALUES ($1, 'cash.open', 'DENY', $2), ($1, 'cash.close', 'DENY', $2)`,
+      [revokableCashierId, ts]
+    );
+    const cashFinRevoked = await fetch(`${baseUrl}/api/finance`, { headers: { Cookie: revCashierCookie } });
+    assert.equal(cashFinRevoked.status, 403);
+
+    // --- H-04: Direct POST /api/medicines/import/execute ignores forged errors & duplicateMedicineId ---
+    const targetMedId = await createMedicine(admin, {
+      brandName: 'H04ProtectedMed',
+      genericName: 'Paracetamol',
+      strength: '500mg',
+      dosageForm: 'Tablet',
+      baseUnitName: 'Tablet',
+    });
+
+    const forgedMissingBrandRes = await fetch(`${baseUrl}/api/medicines/import/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: adminCookie },
+      body: JSON.stringify({
+        rows: [
+          {
+            rowIndex: 2,
+            brandName: 'ValidRollbackCandidate',
+            genericName: 'Loratadine',
+            strength: '10mg',
+            baseUnit: 'Tablet',
+            barcode: '8880001112229',
+            errors: [],
+          },
+          {
+            rowIndex: 3,
+            brandName: '',
+            genericName: 'Fake',
+            baseUnit: 'Tablet',
+            errors: [], // forged empty errors
+          },
+        ],
+      }),
+    });
+    assert.equal(forgedMissingBrandRes.status, 400);
+    const forgedMissingBrandJson = (await forgedMissingBrandRes.json()) as { error: string };
+    assert.match(forgedMissingBrandJson.error, /failed server validation/i);
+    // Entire batch must roll back atomically (ValidRollbackCandidate must NOT exist)
+    const rolledBackMed = await db.queryOne("SELECT id FROM medicines WHERE barcode = '8880001112229'");
+    assert.equal(rolledBackMed, undefined);
+
+    // Invalid calendar expiry date like 2028-02-31 must fail server-side even with errors: []
+    const invalidCalendarRes = await fetch(`${baseUrl}/api/medicines/import/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: adminCookie },
+      body: JSON.stringify({
+        rows: [
+          {
+            rowIndex: 2,
+            brandName: 'CalendarTrapMed',
+            genericName: 'TestGeneric',
+            baseUnit: 'Tablet',
+            openingBatchNumber: 'CAL-01',
+            openingExpiryDate: '2028-02-31',
+            openingQtyBase: '10',
+            costPerBase: '1.00',
+            sellingPricePerBase: '2.00',
+            errors: [],
+          },
+        ],
+      }),
+    });
+    assert.equal(invalidCalendarRes.status, 400);
+
+    // Forged duplicateMedicineId pointing to H04ProtectedMed with mismatched baseUnit or non-matching name
+    const forgedDupIdRes = await fetch(`${baseUrl}/api/medicines/import/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: adminCookie },
+      body: JSON.stringify({
+        rows: [
+          {
+            rowIndex: 2,
+            brandName: 'H04ProtectedMed',
+            genericName: 'Paracetamol',
+            strength: '500mg',
+            baseUnit: 'Bottle', // mismatches Tablet!
+            duplicateMedicineId: targetMedId,
+            duplicateAction: 'USE_EXISTING',
+            openingBatchNumber: 'FORGE-B1',
+            openingExpiryDate: '2030-01-01',
+            openingQtyBase: '5',
+            costPerBase: '1.00',
+            sellingPricePerBase: '2.00',
+            errors: [],
+          },
+        ],
+      }),
+    });
+    assert.equal(forgedDupIdRes.status, 400);
+    const forgedBatch = await db.queryOne("SELECT id FROM batches WHERE medicine_id = $1 AND batch_number = 'FORGE-B1'", [
+      targetMedId,
+    ]);
+    assert.equal(forgedBatch, undefined);
+
+    // Duplicate barcode inside forged execute payload rejected cleanly
+    const dupBarcodeExecRes = await fetch(`${baseUrl}/api/medicines/import/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: adminCookie },
+      body: JSON.stringify({
+        rows: [
+          {
+            brandName: 'DupBcOne',
+            genericName: 'GenA',
+            baseUnit: 'Tablet',
+            barcode: 'DUP-EXEC-777',
+            errors: [],
+          },
+          {
+            brandName: 'DupBcTwo',
+            genericName: 'GenB',
+            baseUnit: 'Tablet',
+            barcode: 'DUP-EXEC-777',
+            errors: [],
+          },
+        ],
+      }),
+    });
+    assert.equal(dupBarcodeExecRes.status, 400);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+
+  // --- H-02: Backup path confinement blocks arbitrary path outside BACKUP_DIR ---
+  const bkp = await createVerifiedBackup(admin, 'MANUAL');
+  const outsidePath = path.join(os.tmpdir(), `outside-escape-${Date.now()}.dump`);
+  fs.copyFileSync(
+    (await db.queryOne<{ file_path: string }>('SELECT file_path FROM backup_records WHERE id = $1', [bkp.id]))!.file_path,
+    outsidePath
+  );
+  const forgedBkpId = crypto.randomUUID();
+  const outsideBytes = fs.readFileSync(outsidePath);
+  const shaOutside = crypto.createHash('sha256').update(outsideBytes).digest('hex');
+  await db.execute(
+    `INSERT INTO backup_records (id, filename, file_path, size_bytes, sha256, integrity_check_result, backup_type, status, created_by, created_at)
+     VALUES ($1, 'outside.dump', $2, $3, $4, 'ok', 'MANUAL', 'VERIFIED', $5, $6)`,
+    [forgedBkpId, outsidePath, outsideBytes.length, shaOutside, admin.id, ts]
+  );
+  try {
+    await assert.rejects(() => restoreFromBackup(admin, forgedBkpId), /outside the authorized backup directory/i);
+  } finally {
+    if (fs.existsSync(outsidePath)) fs.unlinkSync(outsidePath);
+  }
+
+  // --- H-03: Purchase return duplicate purchaseLineId aggregation, invalid settlementType, & concurrent race ---
+  const prMedId = await createMedicine(admin, {
+    brandName: 'H03ReturnGuardMed',
+    genericName: 'Cefixime',
+    strength: '200mg',
+    dosageForm: 'Capsule',
+    baseUnitName: 'Capsule',
+  });
+  const prUnit = (await db.queryOne<{ id: string }>('SELECT id FROM medicine_units WHERE medicine_id = $1 AND is_base = TRUE', [prMedId]))!;
+  const h03Pur = await createPurchase(admin, {
+    supplierId: sup.id,
+    status: 'RECEIVED',
+    paidAmount: '0.00',
+    lines: [
+      {
+        medicineId: prMedId,
+        unitId: prUnit.id,
+        batchNumber: 'H03-B1',
+        expiryDate: '2030-09-01',
+        quantityInput: '10',
+        unitCost: '12.00',
+        sellingPricePerBase: '20.00',
+      },
+    ],
+  });
+  const h03Line = (await db.queryOne<{ id: string; batch_id: string }>('SELECT id, batch_id FROM purchase_lines WHERE purchase_id = $1', [
+    h03Pur.purchaseId,
+  ]))!;
+
+  // Invalid settlementType must reject cleanly
+  await assert.rejects(
+    () =>
+      createPurchaseReturn(admin, {
+        purchaseId: h03Pur.purchaseId,
+        settlementType: 'INVALID_METHOD' as unknown as 'SUPPLIER_CREDIT',
+        reason: 'Invalid settlement guard check',
+        lines: [{ purchaseLineId: h03Line.id, qtyBase: '2' }],
+      }),
+    /Invalid purchase return settlement type/i
+  );
+
+  // Return 2 first -> 8 remaining
+  await createPurchaseReturn(admin, {
+    purchaseId: h03Pur.purchaseId,
+    settlementType: 'SUPPLIER_CREDIT',
+    reason: 'Initial partial return',
+    lines: [{ purchaseLineId: h03Line.id, qtyBase: '2' }],
+  });
+
+  // Duplicate purchaseLineId in a single request (5 + 5 = 10 > 8 remaining) MUST be rejected atomically
+  await assert.rejects(
+    () =>
+      createPurchaseReturn(admin, {
+        purchaseId: h03Pur.purchaseId,
+        settlementType: 'SUPPLIER_CREDIT',
+        reason: 'Duplicate line over-return exploit attempt',
+        lines: [
+          { purchaseLineId: h03Line.id, qtyBase: '5' },
+          { purchaseLineId: h03Line.id, qtyBase: '5' },
+        ],
+      }),
+    /exceeds remaining returnable/i
+  );
+
+  // Concurrent purchase returns (two simultaneous calls each trying to return 6 of remaining 8):
+  const concReturns = await Promise.allSettled([
+    createPurchaseReturn(admin, {
+      purchaseId: h03Pur.purchaseId,
+      settlementType: 'SUPPLIER_CREDIT',
+      reason: 'Concurrent return A',
+      lines: [{ purchaseLineId: h03Line.id, qtyBase: '6' }],
+    }),
+    createPurchaseReturn(admin, {
+      purchaseId: h03Pur.purchaseId,
+      settlementType: 'SUPPLIER_CREDIT',
+      reason: 'Concurrent return B',
+      lines: [{ purchaseLineId: h03Line.id, qtyBase: '6' }],
+    }),
+  ]);
+  const prSuccess = concReturns.filter((r) => r.status === 'fulfilled');
+  const prReject = concReturns.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  assert.equal(prSuccess.length, 1);
+  assert.equal(prReject.length, 1);
+  assert.match(
+    String((prReject[0].reason as Error)?.message || prReject[0].reason),
+    /exceeds remaining returnable|Negative batch stock/i
+  );
+
+  const h03BatchAfter = (await db.queryOne<{ current_qty_base: string }>(
+    "SELECT current_qty_base FROM batches WHERE medicine_id = $1 AND batch_number = 'H03-B1'",
+    [prMedId]
+  ))!;
+  assert.equal(h03BatchAfter.current_qty_base, '2.000000');
+
+  // Verify purchase due_amount & stock_movements ledger sum match exact return arithmetic (10 purchased, 8 returned = 2 * 12 = 24.00 due)
+  const h03PurAfter = (await db.queryOne<{ due_amount: string }>(
+    'SELECT due_amount FROM purchases WHERE id = $1',
+    [h03Pur.purchaseId]
+  ))!;
+  assert.equal(h03PurAfter.due_amount, '24.00');
+  const h03LedgerSum = (await db.queryOne<{ total: string }>(
+    'SELECT COALESCE(SUM(qty_change_base), 0)::text AS total FROM stock_movements WHERE batch_id = $1',
+    [h03Line.batch_id]
+  ))!;
+  assert.equal(Number(h03LedgerSum.total), 2);
+
+  // Concurrent CASH_REFUND purchase return race & closed-session failure rollback verification
+  const cashPur = await createPurchase(admin, {
+    supplierId: sup.id,
+    status: 'RECEIVED',
+    paidAmount: '50.00',
+    paymentMethod: 'BANK',
+    lines: [
+      {
+        medicineId: prMedId,
+        unitId: prUnit.id,
+        batchNumber: 'H03-CASH-B2',
+        expiryDate: '2030-03-01',
+        quantityInput: '10',
+        unitCost: '10.00',
+        sellingPricePerBase: '15.00',
+      },
+    ],
+  });
+  const cashPurLine = (await db.queryOne<{ id: string; batch_id: string }>(
+    'SELECT id, batch_id FROM purchase_lines WHERE purchase_id = $1',
+    [cashPur.purchaseId]
+  ))!;
+  // Ensure CASH_REFUND fails when no session is open on COUNTER-H03 and rolls back batch qty completely
+  await assert.rejects(
+    () =>
+      createPurchaseReturn(admin, {
+        purchaseId: cashPur.purchaseId,
+        settlementType: 'CASH_REFUND',
+        counterCode: 'COUNTER-H03',
+        reason: 'No open drawer should rollback',
+        lines: [{ purchaseLineId: cashPurLine.id, qtyBase: '3' }],
+      }),
+    /OPEN cash session/i
+  );
+  const cashBatchUnchanged = (await db.queryOne<{ current_qty_base: string }>(
+    'SELECT current_qty_base FROM batches WHERE id = $1',
+    [cashPurLine.batch_id]
+  ))!;
+  assert.equal(cashBatchUnchanged.current_qty_base, '10.000000');
+
+  const h03Session = await withTransaction((tx) =>
+    openCashSession(admin, '500.00', 'H03 refund counter', tx, 'COUNTER-H03')
+  );
+  // Concurrent CASH_REFUND returns: 3 units (30.00) + 3 units (30.00) vs 50.00 paid_amount -> 1 succeeds, 1 rejected
+  const cashRefundRace = await Promise.allSettled([
+    createPurchaseReturn(admin, {
+      purchaseId: cashPur.purchaseId,
+      settlementType: 'CASH_REFUND',
+      counterCode: 'COUNTER-H03',
+      cashSessionId: h03Session.id,
+      reason: 'Concurrent cash refund A',
+      lines: [{ purchaseLineId: cashPurLine.id, qtyBase: '3' }],
+    }),
+    createPurchaseReturn(admin, {
+      purchaseId: cashPur.purchaseId,
+      settlementType: 'CASH_REFUND',
+      counterCode: 'COUNTER-H03',
+      cashSessionId: h03Session.id,
+      reason: 'Concurrent cash refund B',
+      lines: [{ purchaseLineId: cashPurLine.id, qtyBase: '3' }],
+    }),
+  ]);
+  assert.equal(cashRefundRace.filter((r) => r.status === 'fulfilled').length, 1);
+  const crRejected = cashRefundRace.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  assert.equal(crRejected.length, 1);
+  assert.match(
+    String((crRejected[0].reason as Error)?.message || crRejected[0].reason),
+    /exceeds remaining paid amount/i
+  );
+  const cashPurAfter = (await db.queryOne<{ paid_amount: string; due_amount: string }>(
+    'SELECT paid_amount, due_amount FROM purchases WHERE id = $1',
+    [cashPur.purchaseId]
+  ))!;
+  assert.equal(cashPurAfter.paid_amount, '20.00');
+  assert.equal(cashPurAfter.due_amount, '50.00');
+  const h03CashMoves = await db.query<{ amount_signed: string }>(
+    "SELECT amount_signed FROM cash_movements WHERE cash_session_id = $1 AND movement_type = 'CASH_REFUND'",
+    [h03Session.id]
+  );
+  assert.equal(h03CashMoves.length, 1);
+  assert.equal(h03CashMoves[0].amount_signed, '30.00');
+
+  const finalRecon = await reconcileInventoryLedger(db);
+  assert.equal(finalRecon.healthy, true);
+  const finalChain = await verifyAuditChain(db);
+  assert.equal(finalChain.valid, true);
+});
+
+test('P0 TASK 1: Backup restore path confinement, symlink blocking, TOCTOU staging, mutex, lifecycle, timeout & rollback safety', async () => {
+  const db = await getDb();
+  const adminRow = (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+  const admin = (await loadAuthUserById(adminRow.id))!;
+
+  const baseBackup = await createVerifiedBackup(admin, 'MANUAL');
+  const baseRec = (await db.queryOne<{ file_path: string; sha256: string }>(
+    'SELECT file_path, sha256 FROM backup_records WHERE id = $1',
+    [baseBackup.id]
+  ))!;
+  const baseBytes = fs.readFileSync(baseRec.file_path);
+  const ts = new Date().toISOString();
+
+  const insertFakeBackupRecord = async (filePath: string, sha256: string) => {
+    const id = crypto.randomUUID();
+    await db.execute(
+      `INSERT INTO backup_records (id, filename, file_path, size_bytes, sha256, integrity_check_result, backup_type, status, created_by, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'ok', 'MANUAL', 'VERIFIED', $6, $7)`,
+      [id, path.basename(filePath) || 'fake.dump', filePath, baseBytes.length, sha256, admin.id, ts]
+    );
+    return id;
+  };
+
+  // 1. Path traversal, symlink outside BACKUP_DIR, symlink inside BACKUP_DIR, directory, nonexistent file
+  const outsideDump = path.join(os.tmpdir(), `outside-sym-${Date.now()}.dump`);
+  const symOutside = path.join(BACKUP_DIR, `sym-outside-${Date.now()}.dump`);
+  const symInside = path.join(BACKUP_DIR, `sym-inside-${Date.now()}.dump`);
+  const dirInside = path.join(BACKUP_DIR, `dir-not-file-${Date.now()}`);
+  const missingInside = path.join(BACKUP_DIR, `missing-${Date.now()}.dump`);
+
+  fs.writeFileSync(outsideDump, baseBytes);
+  fs.symlinkSync(outsideDump, symOutside);
+  fs.symlinkSync(baseRec.file_path, symInside);
+  fs.mkdirSync(dirInside, { recursive: true });
+
+  const traversalId = await insertFakeBackupRecord(path.join(BACKUP_DIR, '..', path.basename(outsideDump)), baseRec.sha256);
+  const symOutsideId = await insertFakeBackupRecord(symOutside, baseRec.sha256);
+  const symInsideId = await insertFakeBackupRecord(symInside, baseRec.sha256);
+  const dirId = await insertFakeBackupRecord(dirInside, baseRec.sha256);
+  const missingId = await insertFakeBackupRecord(missingInside, baseRec.sha256);
+
+  try {
+    await assert.rejects(() => restoreFromBackup(admin, traversalId), /outside the authorized backup directory/i);
+    await assert.rejects(() => restoreFromBackup(admin, symOutsideId), /symbolic link/i);
+    await assert.rejects(() => restoreFromBackup(admin, symInsideId), /symbolic link/i);
+    await assert.rejects(() => restoreFromBackup(admin, dirId), /not a regular file/i);
+    await assert.rejects(() => restoreFromBackup(admin, missingId), /does not exist on disk/i);
+  } finally {
+    for (const p of [outsideDump, symOutside, symInside]) {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.rmdirSync(dirInside);
+    } catch {
+      // ignore
+    }
+    await db.execute('DELETE FROM backup_records WHERE id = ANY($1::text[])', [
+      [traversalId, symOutsideId, symInsideId, dirId, missingId],
+    ]);
+  }
+
+  // 2. TOCTOU protection & staging cleanup + maintenance lifecycle + concurrent mutex
+  const markerPreCat = crypto.randomUUID();
+  await db.execute('INSERT INTO expense_categories (id, name) VALUES ($1, $2)', [
+    markerPreCat,
+    'Before TOCTOU Restore Cat',
+  ]);
+
+  let sawMaintenanceInsideHook = false;
+  let concurrentRejectedErr: unknown = null;
+  const origBytesCopy = fs.readFileSync(baseRec.file_path);
+
+  const toctouRestore = await restoreFromBackup(admin, baseBackup.id, {
+    onBeforePgRestore: async () => {
+      sawMaintenanceInsideHook = isDbMaintenanceMode();
+      await assert.rejects(() => getDb(), /restore in progress/i);
+
+      // Concurrent restore call MUST be rejected immediately by mutex
+      try {
+        await restoreFromBackup(admin, baseBackup.id);
+      } catch (err) {
+        concurrentRejectedErr = err;
+      }
+
+      // Attacker overwrites original file in BACKUP_DIR after verification -> staged copy remains safe
+      fs.writeFileSync(baseRec.file_path, Buffer.from('HIJACKED_AFTER_VERIFICATION'));
+    },
+  });
+
+  // Restore original bytes on disk for later tests
+  fs.writeFileSync(baseRec.file_path, origBytesCopy);
+
+  assert.equal(toctouRestore.integrity, 'ok');
+  assert.equal(sawMaintenanceInsideHook, true);
+  assert.ok(concurrentRejectedErr instanceof Error);
+  assert.match((concurrentRejectedErr as Error).message, /already in progress/i);
+  assert.equal(isDbMaintenanceMode(), false);
+  assert.equal(isBackupRestoreInProgress(), false);
+
+  const dbAfterToctou = await getDb();
+  const markerCheck = await dbAfterToctou.queryOne('SELECT id FROM expense_categories WHERE id = $1', [markerPreCat]);
+  assert.equal(markerCheck, undefined);
+
+  // Verify staging dir has no lingering dump files
+  const lingeringStageFiles = fs.readdirSync(RESTORE_STAGING_DIR).filter((f) => f.endsWith('.dump'));
+  assert.equal(lingeringStageFiles.length, 0);
+
+  // 3. Tampering staged file right before pg_restore aborts & rolls back preserving post-backup data
+  const stageTestBackup = await createVerifiedBackup(admin, 'MANUAL');
+  const keepAfterAbortCat = crypto.randomUUID();
+  await dbAfterToctou.execute('INSERT INTO expense_categories (id, name) VALUES ($1, $2)', [
+    keepAfterAbortCat,
+    'Kept When Staging Tampered',
+  ]);
+
+  await assert.rejects(
+    () =>
+      restoreFromBackup(admin, stageTestBackup.id, {
+        onBeforePgRestore: async (stagingPath) => {
+          fs.chmodSync(stagingPath, 0o600);
+          fs.writeFileSync(stagingPath, Buffer.from('STAGING_TAMPERED'));
+        },
+      }),
+    /checksum mismatch/i
+  );
+  assert.equal(isDbMaintenanceMode(), false);
+  assert.equal(isBackupRestoreInProgress(), false);
+  const dbAfterStageTamper = await getDb();
+  const keptRow = await dbAfterStageTamper.queryOne<{ id: string }>(
+    'SELECT id FROM expense_categories WHERE id = $1',
+    [keepAfterAbortCat]
+  );
+  assert.equal(keptRow?.id, keepAfterAbortCat);
+  assert.equal(fs.readdirSync(RESTORE_STAGING_DIR).filter((f) => f.endsWith('.dump')).length, 0);
+
+  // 4. Subprocess timeout protection safely aborts and rolls back without leaving unknown state
+  await assert.rejects(
+    () => restoreFromBackup(admin, stageTestBackup.id, { restoreTimeoutMs: 5 }),
+    /timed out/i
+  );
+  assert.equal(isDbMaintenanceMode(), false);
+  const dbAfterTimeout = await getDb();
+  const keptAfterTimeout = await dbAfterTimeout.queryOne<{ id: string }>(
+    'SELECT id FROM expense_categories WHERE id = $1',
+    [keepAfterAbortCat]
+  );
+  assert.equal(keptAfterTimeout?.id, keepAfterAbortCat);
+
+  // 5. Post-restore audit chain failure triggers automatic rollback while keeping maintenance mode locked until verified
+  // Create a backup whose DB snapshot has a broken audit chain in an isolated temp DB? Even simpler:
+  // Create a valid snapshot in current DB, break an audit_log entry in a fresh backup? Wait:
+  // If we create a backup after tampering an audit_log row (then restore a clean backup before continuing), let's test BOTH:
+  // Use an isolated throwaway database so we never taint our main test DB's audit chain!
+  const p0SubDb = `medinest_p0_rb_${process.pid}_${Date.now()}`;
+  await withAdminPgClient(async (client) => {
+    await client.query(`DROP DATABASE IF EXISTS "${p0SubDb}" WITH (FORCE)`);
+    await client.query(`CREATE DATABASE "${p0SubDb}"`);
+  });
+  const savedPgDb = process.env.PGDATABASE;
+  await closeDb();
+  process.env.PGDATABASE = p0SubDb;
+  try {
+    const subDb = await getDb();
+    await seedDatabaseIfEmpty();
+    const subAdminRow = (await subDb.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+    const subAdmin = (await loadAuthUserById(subAdminRow.id))!;
+
+    // 5a. Corrupt audit chain in backup -> restore detects broken audit chain and rolls back cleanly to clean pre-restore state
+    const firstSeq = (await subDb.queryOne<{ seq: number }>('SELECT seq FROM audit_logs ORDER BY seq ASC LIMIT 1'))!;
+    await subDb.execute("UPDATE audit_logs SET reason = 'BROKEN_AUDIT_IN_BACKUP' WHERE seq = $1", [firstSeq.seq]);
+    const badAuditBackup = await createVerifiedBackup(subAdmin, 'MANUAL');
+
+    // Re-create clean DB snapshot so PRE_RESTORE has a valid audit chain
+    await closeDb();
+    await withAdminPgClient(async (client) => {
+      await client.query(`DROP DATABASE IF EXISTS "${p0SubDb}" WITH (FORCE)`);
+      await client.query(`CREATE DATABASE "${p0SubDb}"`);
+    });
+    const cleanSubDb = await getDb();
+    await seedDatabaseIfEmpty();
+    const cleanAdminRow = (await cleanSubDb.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+    const cleanAdmin = (await loadAuthUserById(cleanAdminRow.id))!;
+
+    const survivedBadAuditCatId = crypto.randomUUID();
+    await cleanSubDb.execute('INSERT INTO expense_categories (id, name) VALUES ($1, $2)', [
+      survivedBadAuditCatId,
+      'Survived Bad Audit Rollback',
+    ]);
+    await cleanSubDb.execute(
+      `INSERT INTO backup_records (id, filename, file_path, size_bytes, sha256, integrity_check_result, backup_type, status, created_by, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'ok', 'MANUAL', 'VERIFIED', $6, $7)`,
+      [
+        badAuditBackup.id,
+        badAuditBackup.filename,
+        path.join(BACKUP_DIR, badAuditBackup.filename),
+        badAuditBackup.sizeBytes,
+        badAuditBackup.sha256,
+        cleanAdmin.id,
+        ts,
+      ]
+    );
+    await assert.rejects(
+      () => restoreFromBackup(cleanAdmin, badAuditBackup.id),
+      /audit chain check failed/i
+    );
+    assert.equal(isDbMaintenanceMode(), false);
+    const afterBadAuditDb = await getDb();
+    const survivedAuditCat = await afterBadAuditDb.queryOne<{ id: string }>(
+      'SELECT id FROM expense_categories WHERE id = $1',
+      [survivedBadAuditCatId]
+    );
+    assert.equal(survivedAuditCat?.id, survivedBadAuditCatId);
+    assert.equal((await verifyAuditChain(afterBadAuditDb)).valid, true);
+
+    const preCatId = crypto.randomUUID();
+    await afterBadAuditDb.execute('INSERT INTO expense_categories (id, name) VALUES ($1, $2)', [preCatId, 'Clean Pre-Restore']);
+    const cleanBkp = await createVerifiedBackup(cleanAdmin, 'MANUAL');
+
+    // Concurrent Promise.allSettled restore race: exactly 1 succeeds, 1 rejected by mutex
+    const concRestoreResults = await Promise.allSettled([
+      restoreFromBackup(cleanAdmin, cleanBkp.id),
+      restoreFromBackup(cleanAdmin, cleanBkp.id),
+    ]);
+    assert.equal(concRestoreResults.filter((r) => r.status === 'fulfilled').length, 1);
+    const concRej = concRestoreResults.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    assert.equal(concRej.length, 1);
+    assert.match(String((concRej[0].reason as Error)?.message || concRej[0].reason), /already in progress/i);
+
+    // Rollback failure after pg_restore started MUST throw CRITICAL error and leave maintenance mode ACTIVE!
+    const rollbackFailBkp = await createVerifiedBackup(cleanAdmin, 'MANUAL');
+    let criticalErr: unknown = null;
+    try {
+      await restoreFromBackup(cleanAdmin, rollbackFailBkp.id, {
+        restoreTimeoutMs: 5,
+        onBeforeRollback: async (prePath, preStPath) => {
+          if (fs.existsSync(prePath)) fs.unlinkSync(prePath);
+          if (preStPath && fs.existsSync(preStPath)) {
+            fs.chmodSync(preStPath, 0o600);
+            fs.unlinkSync(preStPath);
+          }
+        },
+      });
+    } catch (err) {
+      criticalErr = err;
+    } finally {
+      assert.equal(isDbMaintenanceMode(), true);
+      setDbMaintenanceMode(false);
+    }
+    assert.ok(criticalErr instanceof Error);
+    assert.match((criticalErr as Error).message, /CRITICAL:.*rollback.*failed/i);
+    assert.equal(isBackupRestoreInProgress(), false);
+
+    // 5b. Failed inventory reconciliation after restore triggers automatic verified rollback
+    const reconDb = await getDb();
+    const medId = await createMedicine(cleanAdmin, {
+      brandName: 'BadLedgerBkpMed',
+      genericName: 'Paracetamol',
+      strength: '500mg',
+      baseUnitName: 'Tablet',
+    });
+    const bId = crypto.randomUUID();
+    await reconDb.execute(
+      `INSERT INTO batches (id, medicine_id, batch_number, expiry_date, received_date, purchase_cost_per_base, selling_price_per_base, initial_qty_base, current_qty_base, base_unit_name, status, notes, created_at, updated_at)
+       VALUES ($1, $2, 'BL-1', '2030-01-01', '2026-01-01', '1.000000', '2.00', '10.000000', '10.000000', 'Tablet', 'ACTIVE', '', $3, $3)`,
+      [bId, medId, ts]
+    );
+    // Notice: stock_movements has 0 rows for bId while batches.current_qty_base = 10 -> reconcileInventoryLedger fails!
+    const badLedgerBkp = await createVerifiedBackup(cleanAdmin, 'MANUAL');
+    // Now fix the live DB by deleting that inconsistent batch and adding a real post-backup marker category
+    await reconDb.execute('DELETE FROM batches WHERE id = $1', [bId]);
+    const survivedCatId = crypto.randomUUID();
+    await reconDb.execute('INSERT INTO expense_categories (id, name) VALUES ($1, $2)', [
+      survivedCatId,
+      'Survived Ledger Rollback',
+    ]);
+
+    await assert.rejects(
+      () => restoreFromBackup(cleanAdmin, badLedgerBkp.id),
+      /inventory ledger reconciliation found/i
+    );
+    assert.equal(isDbMaintenanceMode(), false);
+    const afterLedgerRollbackDb = await getDb();
+    const survivedCat = await afterLedgerRollbackDb.queryOne<{ id: string }>(
+      'SELECT id FROM expense_categories WHERE id = $1',
+      [survivedCatId]
+    );
+    assert.equal(survivedCat?.id, survivedCatId);
+    const badBatchRestored = await afterLedgerRollbackDb.queryOne('SELECT id FROM batches WHERE id = $1', [bId]);
+    assert.equal(badBatchRestored, undefined);
+
+    // 5c. C-01: Pre-execution 409 (active external PG session) MUST NOT run destructive rollback or lock server in 503
+    const c01Db = await getDb();
+    const c01Backup = await createVerifiedBackup(cleanAdmin, 'MANUAL');
+    const postBackupMarkerId = crypto.randomUUID();
+    await c01Db.execute('INSERT INTO expense_categories (id, name) VALUES ($1, $2)', [
+      postBackupMarkerId,
+      'C01 Untouched Live Marker',
+    ]);
+
+    const extClient = new pg.Client({
+      host: basePgHost,
+      port: basePgPort,
+      database: p0SubDb,
+      user: basePgUser,
+      password: basePgPassword,
+      application_name: 'external_c01_blocker',
+    });
+    await extClient.connect();
+    // Hold an active (non-idle) query on the target database while restore attempts to run
+    const sleepPromise = extClient.query('SELECT pg_sleep(3)').catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 150));
+
+    let rollbackHookCalledOnPreAbort = false;
+    try {
+      // Direct service test: 409 conflict without triggering onBeforeRollback and without locking maintenance mode
+      await assert.rejects(
+        () =>
+          restoreFromBackup(cleanAdmin, c01Backup.id, {
+            onBeforeRollback: () => {
+              rollbackHookCalledOnPreAbort = true;
+            },
+          }),
+        (err: unknown) => {
+          const e = err as Error & { statusCode?: number };
+          assert.equal(e.statusCode, 409);
+          assert.match(e.message, /active external database connection/i);
+          return true;
+        }
+      );
+      assert.equal(rollbackHookCalledOnPreAbort, false);
+      assert.equal(isDbMaintenanceMode(), false);
+      assert.equal(isBackupRestoreInProgress(), false);
+
+      // HTTP route verification: returns 409 (NOT 500 CRITICAL) and /api/health returns 200 (NOT 503)
+      const c01App = express();
+      c01App.use(express.json({ limit: '12mb' }));
+      c01App.use(cookieParser());
+      c01App.use(resolveSessionMiddleware);
+      c01App.use('/api', buildApiRouter());
+      c01App.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+        if (res.headersSent) return;
+        const sanitized = sanitizeHttpError(err);
+        res.status(sanitized.status).json({ error: sanitized.message });
+      });
+      const c01Srv = await new Promise<import('node:http').Server>((resolve) => {
+        const s = c01App.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      try {
+        const c01Addr = c01Srv.address() as import('node:net').AddressInfo;
+        const c01Url = `http://127.0.0.1:${c01Addr.port}`;
+        const loginRes = await fetch(`${c01Url}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest' },
+          body: JSON.stringify({ username: 'admin', password: 'Admin@123' }),
+        });
+        assert.equal(loginRes.status, 200);
+        const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+
+        const chgRes = await fetch(`${c01Url}/api/auth/change-password`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: cookie },
+          body: JSON.stringify({ currentPassword: 'Admin@123', newPassword: 'Admin@NewC01!' }),
+        });
+        assert.equal(chgRes.status, 200);
+
+        const restoreHttpRes = await fetch(`${c01Url}/api/admin/backups/${c01Backup.id}/restore`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: cookie },
+        });
+        assert.equal(restoreHttpRes.status, 409);
+        const restoreErrJson = (await restoreHttpRes.json()) as { error: string };
+        assert.match(restoreErrJson.error, /active external database connection/i);
+
+        assert.equal(isDbMaintenanceMode(), false);
+        const healthAfter = await fetch(`${c01Url}/api/health`);
+        assert.equal(healthAfter.status, 200);
+      } finally {
+        await new Promise<void>((resolve) => c01Srv.close(() => resolve()));
+      }
+
+      // Live DB state inserted after backup remains completely intact (no rollback overwrote it)
+      const dbAfterC01 = await getDb();
+      const untouchedMarker = await dbAfterC01.queryOne<{ id: string }>(
+        'SELECT id FROM expense_categories WHERE id = $1',
+        [postBackupMarkerId]
+      );
+      assert.equal(untouchedMarker?.id, postBackupMarkerId);
+    } finally {
+      try {
+        await extClient.end();
+      } catch {
+        // ignore
+      }
+      await sleepPromise;
+    }
+  } finally {
+    setDbMaintenanceMode(false);
+    await closeDb();
+    process.env.PGDATABASE = savedPgDb;
+    await withAdminPgClient(async (client) => {
+      await client.query(`DROP DATABASE IF EXISTS "${p0SubDb}" WITH (FORCE)`);
+    });
+    await getDb();
+  }
+});
+
+test('P1 BATCH 2: Finance/Dashboard least-privilege separation and Reports JSON/Excel Profit & COGS redaction', async () => {
+  const db = await getDb();
+  const adminRow = (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+  const admin = (await loadAuthUserById(adminRow.id))!;
+  const ts = new Date().toISOString();
+
+  // Ensure open cash session, expense, and completed sale exist in DB
+  await withTransaction(async (tx) => {
+    const existingSession = await getActiveCashSessionId(tx, 'COUNTER-1');
+    if (!existingSession) {
+      await openCashSession(admin, '1500.00', 'Batch 2 test float', tx, 'COUNTER-1');
+    }
+    const expCat = (await tx.queryOne<{ id: string }>('SELECT id FROM expense_categories LIMIT 1'))!;
+    await createExpense(
+      admin,
+      {
+        categoryId: expCat.id,
+        name: 'Batch2 Sensitive Expense Check',
+        amount: '125.00',
+        paymentMethod: 'BANK',
+      },
+      tx
+    );
+  });
+
+  // Create distinct single-domain roles: CashOnly, ExpenseOnly, ReportViewOnly, ReportWithProfit
+  const roles = [
+    { id: crypto.randomUUID(), name: 'Batch2CashOnly', perms: ['cash.open', 'cash.close'] },
+    { id: crypto.randomUUID(), name: 'Batch2ExpenseOnly', perms: ['expenses.manage', 'expenses.reverse'] },
+    { id: crypto.randomUUID(), name: 'Batch2ReportViewOnly', perms: ['reports.view'] },
+    { id: crypto.randomUUID(), name: 'Batch2ReportProfit', perms: ['reports.view', 'reports.profit'] },
+  ];
+  for (const r of roles) {
+    await db.execute(
+      'INSERT INTO roles (id, name, description, is_system, created_at) VALUES ($1, $2, $3, FALSE, $4)',
+      [r.id, r.name, 'Batch 2 test role', ts]
+    );
+    for (const p of r.perms) {
+      await db.execute('INSERT INTO role_permissions (role_id, permission_code) VALUES ($1, $2)', [r.id, p]);
+    }
+  }
+
+  const users = [
+    { id: crypto.randomUUID(), username: 'b2_cash_only', roleId: roles[0].id },
+    { id: crypto.randomUUID(), username: 'b2_expense_only', roleId: roles[1].id },
+    { id: crypto.randomUUID(), username: 'b2_report_view', roleId: roles[2].id },
+    { id: crypto.randomUUID(), username: 'b2_report_profit', roleId: roles[3].id },
+  ];
+  const pwHash = hashPassword('Batch2Pass@123');
+  for (const u of users) {
+    await db.execute(
+      `INSERT INTO users (id, username, full_name, password_hash, role_id, is_super_admin, is_active, must_change_password, created_at, updated_at)
+       VALUES ($1, $2, $2, $3, $4, FALSE, TRUE, FALSE, $5, $5)`,
+      [u.id, u.username, pwHash, u.roleId, ts]
+    );
+  }
+
+  const app = express();
+  app.use(express.json({ limit: '12mb' }));
+  app.use(cookieParser());
+  app.use(resolveSessionMiddleware);
+  app.use('/api', buildApiRouter());
+  app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    const sanitized = sanitizeHttpError(err);
+    res.status(sanitized.status).json({ error: sanitized.message });
+  });
+
+  const srv = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = srv.address() as import('node:net').AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const login = async (username: string) => {
+      const r = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest' },
+        body: JSON.stringify({ username, password: 'Batch2Pass@123' }),
+      });
+      assert.equal(r.status, 200);
+      return r.headers.get('set-cookie')!.split(';')[0];
+    };
+
+    const [cashCookie, expCookie, repViewCookie, repProfitCookie] = await Promise.all([
+      login('b2_cash_only'),
+      login('b2_expense_only'),
+      login('b2_report_view'),
+      login('b2_report_profit'),
+    ]);
+
+    // 1. Cash-only user: sees cash sessions on /finance, NO expenses; dashboard hides expenses & sales
+    const cashFin = await fetch(`${baseUrl}/api/finance`, { headers: { Cookie: cashCookie } });
+    assert.equal(cashFin.status, 200);
+    const cashFinJson = (await cashFin.json()) as {
+      access: { cash: boolean; expenses: boolean };
+      openSessions: unknown[];
+      sessions: unknown[];
+      expenseCategories: unknown[];
+      expenses: unknown[];
+    };
+    assert.deepEqual(cashFinJson.access, { cash: true, expenses: false });
+    assert.ok(cashFinJson.openSessions.length >= 1);
+    assert.ok(cashFinJson.sessions.length >= 1);
+    assert.equal(cashFinJson.expenseCategories.length, 0);
+    assert.equal(cashFinJson.expenses.length, 0);
+
+    const cashDash = await fetch(`${baseUrl}/api/dashboard`, { headers: { Cookie: cashCookie } });
+    assert.equal(cashDash.status, 200);
+    const cashDashJson = (await cashDash.json()) as {
+      access: { cash: boolean; expenses: boolean; sales: boolean; profit: boolean; parties: boolean };
+      kpis: Record<string, unknown>;
+    };
+    assert.deepEqual(cashDashJson.access, {
+      cash: true,
+      expenses: false,
+      sales: false,
+      profit: false,
+      parties: false,
+    });
+    assert.notEqual(cashDashJson.kpis.activeDrawerExpectedCash, null);
+    assert.equal(cashDashJson.kpis.todayExpenses, null);
+    assert.equal(cashDashJson.kpis.todayNetSales, null);
+    assert.equal(cashDashJson.kpis.todaySaleCount, 0);
+    assert.equal(cashDashJson.kpis.todayGrossProfit, null);
+
+    // 2. Expenses-only user: sees expenses on /finance, NO cash sessions/openDrawers; dashboard hides cash drawers & sales
+    const expFin = await fetch(`${baseUrl}/api/finance`, { headers: { Cookie: expCookie } });
+    assert.equal(expFin.status, 200);
+    const expFinJson = (await expFin.json()) as {
+      currentCounter: string | null;
+      access: { cash: boolean; expenses: boolean };
+      activeSummary: unknown;
+      openSessions: unknown[];
+      sessions: unknown[];
+      expenseCategories: unknown[];
+      expenses: Array<{ name: string }>;
+    };
+    assert.deepEqual(expFinJson.access, { cash: false, expenses: true });
+    assert.equal(expFinJson.currentCounter, null);
+    assert.equal(expFinJson.activeSummary, null);
+    assert.equal(expFinJson.openSessions.length, 0);
+    assert.equal(expFinJson.sessions.length, 0);
+    assert.ok(expFinJson.expenseCategories.length >= 1);
+    assert.ok(expFinJson.expenses.some((e) => e.name === 'Batch2 Sensitive Expense Check'));
+
+    const expDash = await fetch(`${baseUrl}/api/dashboard`, { headers: { Cookie: expCookie } });
+    assert.equal(expDash.status, 200);
+    const expDashJson = (await expDash.json()) as {
+      access: { cash: boolean; expenses: boolean; sales: boolean };
+      kpis: Record<string, unknown>;
+    };
+    assert.equal(expDashJson.access.cash, false);
+    assert.equal(expDashJson.access.expenses, true);
+    assert.equal(expDashJson.access.sales, false);
+    assert.equal(expDashJson.kpis.activeDrawerExpectedCash, null);
+    assert.equal(expDashJson.kpis.activeCashSessionNumber, null);
+    assert.equal(expDashJson.kpis.activeCounterCode, null);
+    assert.equal(expDashJson.kpis.openDrawerCount, 0);
+    assert.equal(expDashJson.kpis.totalOpenDrawerExpectedCash, null);
+    assert.deepEqual(expDashJson.kpis.openDrawers, []);
+    assert.notEqual(expDashJson.kpis.todayExpenses, null);
+    assert.equal(expDashJson.kpis.todayNetSales, null);
+    assert.equal(expDashJson.kpis.todaySaleCount, 0);
+
+    // 3. Report-view-only user vs Report+Profit user: JSON + Excel COGS/profit/cost_valuation redaction
+    const repViewRes = await fetch(`${baseUrl}/api/reports`, { headers: { Cookie: repViewCookie } });
+    assert.equal(repViewRes.status, 200);
+    const repViewJson = (await repViewRes.json()) as {
+      profitSummary: Record<string, string>;
+      salesRows: Array<Record<string, unknown>>;
+      salesByMedicine: Array<Record<string, unknown>>;
+      inventoryValuation: Array<Record<string, unknown>>;
+    };
+    assert.equal(repViewJson.profitSummary.cogs, 'RESTRICTED');
+    assert.equal(repViewJson.profitSummary.cogsReversedOnReturns, 'RESTRICTED');
+    assert.equal(repViewJson.profitSummary.netCogs, 'RESTRICTED');
+    assert.equal(repViewJson.profitSummary.grossProfit, 'RESTRICTED');
+    assert.equal(repViewJson.profitSummary.netProfit, 'RESTRICTED');
+    for (const s of repViewJson.salesRows) {
+      assert.equal('total_cogs' in s, false);
+    }
+    for (const m of repViewJson.salesByMedicine) {
+      assert.equal('total_cogs' in m, false);
+    }
+    for (const iv of repViewJson.inventoryValuation) {
+      assert.equal('cost_valuation' in iv, false);
+    }
+    for (let i = 1; i < repViewJson.inventoryValuation.length; i += 1) {
+      assert.ok(
+        Number(repViewJson.inventoryValuation[i - 1].retail_valuation) >=
+          Number(repViewJson.inventoryValuation[i].retail_valuation)
+      );
+    }
+
+    const repViewExportRes = await fetch(`${baseUrl}/api/reports/export`, { headers: { Cookie: repViewCookie } });
+    assert.equal(repViewExportRes.status, 200);
+    const repViewBuf = Buffer.from(await repViewExportRes.arrayBuffer());
+    const restrictedWb = new ExcelJS.Workbook();
+    await restrictedWb.xlsx.load(repViewBuf as unknown as Parameters<typeof restrictedWb.xlsx.load>[0]);
+    const sheetNames = restrictedWb.worksheets.map((ws) => ws.name);
+    assert.equal(sheetNames.includes('Profit_Summary'), false);
+    assert.ok(sheetNames.includes('Sales_Summary'));
+    for (const ws of restrictedWb.worksheets) {
+      assert.equal(ws.state, 'visible');
+      ws.eachRow((row) => {
+        row.eachCell((cell) => {
+          const valStr = typeof cell.value === 'object' && cell.value && 'formula' in cell.value
+            ? String((cell.value as { formula?: unknown }).formula || '')
+            : String(cell.value ?? '');
+          assert.equal(/total_cogs|cost_valuation|grossProfit|netProfit|netCogs|cogsReversedOnReturns/i.test(valStr), false);
+          assert.equal(/^=/.test(valStr.trim()), false);
+        });
+      });
+    }
+
+    // Report+Profit user retains full Profit_Summary, total_cogs, and cost_valuation
+    const repProfitRes = await fetch(`${baseUrl}/api/reports`, { headers: { Cookie: repProfitCookie } });
+    assert.equal(repProfitRes.status, 200);
+    const repProfitJson = (await repProfitRes.json()) as {
+      profitSummary: Record<string, string>;
+      inventoryValuation: Array<Record<string, unknown>>;
+    };
+    assert.notEqual(repProfitJson.profitSummary.grossProfit, 'RESTRICTED');
+    if (repProfitJson.inventoryValuation.length > 0) {
+      assert.equal('cost_valuation' in repProfitJson.inventoryValuation[0], true);
+    }
+
+    const repProfitExportRes = await fetch(`${baseUrl}/api/reports/export`, { headers: { Cookie: repProfitCookie } });
+    assert.equal(repProfitExportRes.status, 200);
+    const repProfitBuf = Buffer.from(await repProfitExportRes.arrayBuffer());
+    const fullWb = new ExcelJS.Workbook();
+    await fullWb.xlsx.load(repProfitBuf as unknown as Parameters<typeof fullWb.xlsx.load>[0]);
+    assert.equal(fullWb.worksheets.map((ws) => ws.name).includes('Profit_Summary'), true);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('P1 BATCH 3: Unique partial indexes, cross-endpoint medicine concurrency, SKIP/USE_EXISTING validation, strict rxRequired, text bounds/control chars, recursive unsafe keys, and batch case consistency', async () => {
+  const db = await getDb();
+  const adminRow = (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+  const admin = (await loadAuthUserById(adminRow.id))!;
+
+  // 1. Verify PostgreSQL partial unique indexes exist & block case-insensitive duplicates while allowing empty barcodes
+  const idxRows = await db.query<{ indexname: string }>(
+    "SELECT indexname FROM pg_indexes WHERE tablename IN ('medicines', 'batches') AND indexname IN ('uq_medicines_barcode_lower', 'uq_medicines_code_lower', 'uq_batches_med_batch_lower_exp')"
+  );
+  assert.equal(idxRows.length, 3);
+
+  const emptyBcId1 = await createMedicine(admin, {
+    brandName: 'Batch3EmptyBc1',
+    genericName: 'Paracetamol',
+    strength: '10mg',
+    baseUnitName: 'Tablet',
+    barcode: '',
+  });
+  const emptyBcId2 = await createMedicine(admin, {
+    brandName: 'Batch3EmptyBc2',
+    genericName: 'Paracetamol',
+    strength: '20mg',
+    baseUnitName: 'Tablet',
+    barcode: '',
+  });
+  assert.ok(emptyBcId1 && emptyBcId2);
+
+  // Direct SQL case-insensitive duplicate barcode triggers PG 23505 -> sanitizeHttpError maps to 409
+  await assert.rejects(
+    async () => {
+      const ts = new Date().toISOString();
+      await db.execute(
+        `INSERT INTO medicines (id, medicine_code, barcode, brand_name, generic_name, base_unit_name, created_at, updated_at)
+         VALUES ($1, 'B3-RAW-1', 'B3-CASE-BC', 'RawMed', 'Generic', 'Tablet', $2, $2)`,
+        [crypto.randomUUID(), ts]
+      );
+      await db.execute(
+        `INSERT INTO medicines (id, medicine_code, barcode, brand_name, generic_name, base_unit_name, created_at, updated_at)
+         VALUES ($1, 'B3-RAW-2', 'b3-case-bc', 'RawMed2', 'Generic', 'Tablet', $2, $2)`,
+        [crypto.randomUUID(), ts]
+      );
+    },
+    (err: unknown) => {
+      const sanitized = sanitizeHttpError(err);
+      assert.equal(sanitized.status, 409);
+      assert.match(sanitized.message, /barcode/i);
+      return true;
+    }
+  );
+
+  // 2. Cross-endpoint concurrency: createMedicine vs executeExcelImport racing on identical barcode & medicineCode
+  const raceBarcode = `RACE-BC-${Date.now()}`;
+  const raceCode = `RACE-MED-${Date.now()}`;
+  const raceResults = await Promise.allSettled([
+    createMedicine(admin, {
+      medicineCode: raceCode,
+      barcode: raceBarcode,
+      brandName: 'RaceMedApi',
+      genericName: 'Cetirizine',
+      strength: '10mg',
+      baseUnitName: 'Tablet',
+    }),
+    executeExcelImport(admin, [
+      {
+        rowIndex: 2,
+        medicineCode: raceCode.toLowerCase(),
+        barcode: raceBarcode.toLowerCase(),
+        brandName: 'RaceMedExcel',
+        genericName: 'Cetirizine',
+        strength: '10mg',
+        baseUnit: 'Tablet',
+      },
+    ]),
+  ]);
+  assert.equal(raceResults.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(raceResults.filter((r) => r.status === 'rejected').length, 1);
+
+  // 3. Strict rxRequired validation in BOTH parseAndValidateExcelImport & executeExcelImport
+  for (const invalidRx of [2, 99, -1, 'MAYBE']) {
+    await assert.rejects(
+      () =>
+        executeExcelImport(admin, [
+          {
+            rowIndex: 2,
+            brandName: 'RxFlagCheck',
+            genericName: 'TestGeneric',
+            baseUnit: 'Tablet',
+            rxRequired: invalidRx as unknown as boolean,
+          },
+        ]),
+      /Invalid rx_required flag/i
+    );
+  }
+  const rxXlsx = await writeSheetsToXlsxBuffer([
+    {
+      name: 'Medicines_Import',
+      rows: [
+        {
+          brand_name: 'RxNumericCellTest',
+          generic_name: 'Amoxicillin',
+          base_unit: 'Capsule',
+          rx_required: 2,
+        },
+      ],
+    },
+  ]);
+  const rxPreview = await parseAndValidateExcelImport(rxXlsx);
+  assert.ok(rxPreview[0].errors.some((e) => /Invalid rx_required flag/i.test(e)));
+
+  // 4. Text length bounds & control character checks in parseAndValidateExcelImport, executeExcelImport, and createMedicine
+  await assert.rejects(
+    () =>
+      createMedicine(admin, {
+        brandName: 'Control\nCharMed',
+        genericName: 'Generic',
+        baseUnitName: 'Tablet',
+      }),
+    /control characters/i
+  );
+  await assert.rejects(
+    () =>
+      executeExcelImport(admin, [
+        {
+          rowIndex: 2,
+          brandName: 'ValidName',
+          genericName: 'Generic\tTab',
+          baseUnit: 'Tablet',
+        },
+      ]),
+    /control characters/i
+  );
+  await assert.rejects(
+    () =>
+      executeExcelImport(admin, [
+        {
+          rowIndex: 2,
+          brandName: 'A'.repeat(161),
+          genericName: 'Generic',
+          baseUnit: 'Tablet',
+        },
+      ]),
+    /maximum length/i
+  );
+  const ctrlXlsx = await writeSheetsToXlsxBuffer([
+    {
+      name: 'Medicines_Import',
+      rows: [
+        {
+          brand_name: 'ExcelCtrlBrand',
+          generic_name: 'Generic',
+          base_unit: 'Tablet',
+          category: 'Cat\nInject',
+          strength: 'S'.repeat(65),
+        },
+      ],
+    },
+  ]);
+  const ctrlPreview = await parseAndValidateExcelImport(ctrlXlsx);
+  assert.ok(ctrlPreview[0].errors.some((e) => /control characters/i.test(e)));
+  assert.ok(ctrlPreview[0].errors.some((e) => /maximum length/i.test(e)));
+
+  // 5. SKIP & USE_EXISTING must NOT bypass field validation!
+  const existingBrand = 'Batch3ExistingDupMed';
+  const existingStrength = '500mg';
+  const existingDupId = await createMedicine(admin, {
+    medicineCode: 'B3-EX-001',
+    barcode: 'B3-EX-BC-001',
+    brandName: existingBrand,
+    genericName: 'Paracetamol',
+    strength: existingStrength,
+    baseUnitName: 'Tablet',
+  });
+  await createMedicine(admin, {
+    medicineCode: 'B3-OT-002',
+    barcode: 'B3-OTHER-BC-002',
+    brandName: 'OtherBarcodeOwner',
+    genericName: 'Ibuprofen',
+    strength: '400mg',
+    baseUnitName: 'Tablet',
+  });
+
+  // Malformed SKIP row (negative secondaryConversion & invalid rxRequired) must still throw!
+  await assert.rejects(
+    () =>
+      executeExcelImport(admin, [
+        {
+          rowIndex: 2,
+          brandName: existingBrand,
+          genericName: 'Paracetamol',
+          strength: existingStrength,
+          baseUnit: 'Tablet',
+          duplicateAction: 'SKIP',
+          secondaryUnit: 'Strip',
+          secondaryConversion: '-5',
+        },
+      ]),
+    /cannot be negative/i
+  );
+  await assert.rejects(
+    () =>
+      executeExcelImport(admin, [
+        {
+          rowIndex: 2,
+          brandName: existingBrand,
+          genericName: 'Paracetamol',
+          strength: existingStrength,
+          baseUnit: 'Tablet',
+          duplicateAction: 'SKIP',
+          rxRequired: 99 as unknown as boolean,
+        },
+      ]),
+    /Invalid rx_required flag/i
+  );
+
+  // USE_EXISTING row with invalid box_unit === base_unit or barcode belonging to another medicine must throw!
+  await assert.rejects(
+    () =>
+      executeExcelImport(admin, [
+        {
+          rowIndex: 2,
+          brandName: existingBrand,
+          genericName: 'Paracetamol',
+          strength: existingStrength,
+          baseUnit: 'Tablet',
+          duplicateAction: 'USE_EXISTING',
+          boxUnit: 'Tablet',
+          boxConversion: '10',
+        },
+      ]),
+    /box_unit must differ from base_unit/i
+  );
+  await assert.rejects(
+    () =>
+      executeExcelImport(admin, [
+        {
+          rowIndex: 2,
+          brandName: existingBrand,
+          genericName: 'Paracetamol',
+          strength: existingStrength,
+          baseUnit: 'Tablet',
+          barcode: 'b3-other-bc-002',
+          duplicateAction: 'USE_EXISTING',
+        },
+      ]),
+    /belongs to a different medicine/i
+  );
+
+  // 6. Recursive unsafe key rejection (nested __proto__ / constructor parsed via JSON)
+  const nestedProtoRow = JSON.parse(
+    '{"brandName":"ProtoNested","genericName":"Gen","baseUnit":"Tablet","raw":{"nested":{"__proto__":{"polluted":true}}}}'
+  ) as Record<string, unknown>;
+  await assert.rejects(() => executeExcelImport(admin, [nestedProtoRow]), /unsafe payload structure/i);
+
+  const nestedConstructorArrayRow = JSON.parse(
+    '{"brandName":"ProtoArr","genericName":"Gen","baseUnit":"Tablet","raw":{"list":[{"constructor":{"prototype":{"x":1}}}]}}'
+  ) as Record<string, unknown>;
+  await assert.rejects(() => executeExcelImport(admin, [nestedConstructorArrayRow]), /unsafe payload structure/i);
+
+  // 7. Case-insensitive batch consistency between purchaseService and Excel import
+  const sup = (await db.queryOne<{ id: string }>("SELECT id FROM suppliers WHERE code = 'SUP-001'"))!;
+  const baseUnitRow = (await db.queryOne<{ id: string }>(
+    "SELECT id FROM medicine_units WHERE medicine_id = $1 AND is_base = TRUE",
+    [existingDupId]
+  ))!;
+  await createPurchase(admin, {
+    supplierId: sup.id,
+    status: 'RECEIVED',
+    paidAmount: '0.00',
+    lines: [
+      {
+        medicineId: existingDupId,
+        unitId: baseUnitRow.id,
+        batchNumber: 'BatchCase-ABC',
+        expiryDate: '2030-05-01',
+        quantityInput: '10',
+        unitCost: '5.00',
+        sellingPricePerBase: '8.00',
+      },
+    ],
+  });
+  // Second purchase with lowercase 'batchcase-abc' updates the SAME batch (WAC/qty = 15) rather than creating duplicate
+  await createPurchase(admin, {
+    supplierId: sup.id,
+    status: 'RECEIVED',
+    paidAmount: '0.00',
+    lines: [
+      {
+        medicineId: existingDupId,
+        unitId: baseUnitRow.id,
+        batchNumber: 'batchcase-abc',
+        expiryDate: '2030-05-01',
+        quantityInput: '5',
+        unitCost: '5.00',
+        sellingPricePerBase: '8.00',
+      },
+    ],
+  });
+  const mergedBatches = await db.query<{ current_qty_base: string }>(
+    "SELECT current_qty_base FROM batches WHERE medicine_id = $1 AND LOWER(batch_number) = 'batchcase-abc'",
+    [existingDupId]
+  );
+  assert.equal(mergedBatches.length, 1);
+  assert.equal(Number(mergedBatches[0].current_qty_base), 15);
+});
+
+test('P3 BATCH 5: XLSX ZIP header consistency, duplicate entry rejection, path canonicalization, and formula edge cases', async () => {
+  // 1. Export formula neutralization for leading spaces, zero-width chars, tabs, and newlines while keeping pure negative decimals
+  const edgeBuf = await writeSheetsToXlsxBuffer([
+    {
+      name: 'FormulaEdges',
+      rows: [
+        {
+          leadSpaceEq: ' =SUM(A1:A2)',
+          tabEq: '\t=1+1',
+          zwEq: '\u200b=cmd|calc',
+          leadSpacePlus: ' +cmd',
+          multiLine: 'Line1\n=SUM(B1:B2)',
+          pureNeg: '-50.00',
+          normalText: 'Paracetamol 500mg',
+        },
+      ],
+    },
+  ]);
+  const edgeWb = new ExcelJS.Workbook();
+  await edgeWb.xlsx.load(edgeBuf as unknown as Parameters<typeof edgeWb.xlsx.load>[0]);
+  const r2 = edgeWb.worksheets[0].getRow(2);
+  assert.equal(r2.getCell(1).value, "' =SUM(A1:A2)");
+  assert.equal(r2.getCell(2).value, "'\t=1+1");
+  assert.equal(r2.getCell(3).value, "'\u200b=cmd|calc");
+  assert.equal(r2.getCell(4).value, "' +cmd");
+  assert.equal(r2.getCell(5).value, "'Line1\n=SUM(B1:B2)");
+  assert.equal(r2.getCell(6).value, '-50.00');
+  assert.equal(r2.getCell(7).value, 'Paracetamol 500mg');
+
+  // 2. Duplicate ZIP entry rejection (including case-insensitive alias)
+  const dupEntryZip = buildRawZipBuffer([
+    { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+    { name: 'xl/workbook.xml', content: Buffer.from('<workbook/>') },
+    { name: 'xl/WORKBOOK.xml', content: Buffer.from('<workbook/>') },
+  ]);
+  await assert.rejects(() => parseAndValidateExcelImport(dupEntryZip), /duplicate entry/i);
+
+  // 3. Canonical malformed ZIP paths (dot segment & empty double-slash segment & leading slash)
+  const dotSegmentZip = buildRawZipBuffer([
+    { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+    { name: 'xl/./workbook.xml', content: Buffer.from('<workbook/>') },
+  ]);
+  await assert.rejects(() => parseAndValidateExcelImport(dotSegmentZip), /path traversal/i);
+
+  const emptySegZip = buildRawZipBuffer([
+    { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+    { name: 'xl//workbook.xml', content: Buffer.from('<workbook/>') },
+  ]);
+  await assert.rejects(() => parseAndValidateExcelImport(emptySegZip), /path traversal/i);
+
+  // 4. Local-vs-Central ZIP header mismatch checks (filename, method, sizes without bit-3 flag)
+  const eocdOffsetFor = (buf: Buffer) => {
+    for (let i = buf.length - 22; i >= 0; i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) return i;
+    }
+    return -1;
+  };
+
+  // Filename mismatch: same length, local 'xx/workbook.xml' vs central 'xl/workbook.xml'
+  const fnameMismatchZip = buildRawZipBuffer([
+    { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+    { name: 'xl/workbook.xml', content: Buffer.from('<workbook/>') },
+  ]);
+  const eocd1 = eocdOffsetFor(fnameMismatchZip);
+  const cd1 = fnameMismatchZip.readUInt32LE(eocd1 + 16);
+  const secondCdLocalOff = fnameMismatchZip.readUInt32LE(cd1 + 46 + '[Content_Types].xml'.length + 42);
+  fnameMismatchZip.write('xx', secondCdLocalOff + 30, 'utf8');
+  await assert.rejects(() => parseAndValidateExcelImport(fnameMismatchZip), /filename mismatch/i);
+
+  // Method mismatch: central says stored (0), local says deflate (8)
+  const methodMismatchZip = buildRawZipBuffer([
+    { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+    { name: 'xl/workbook.xml', content: Buffer.from('<workbook/>') },
+  ]);
+  methodMismatchZip.writeUInt16LE(8, 8);
+  await assert.rejects(() => parseAndValidateExcelImport(methodMismatchZip), /compression method mismatch/i);
+
+  // Size mismatch without bit-3 data descriptor flag
+  const sizeMismatchZip = buildRawZipBuffer([
+    { name: '[Content_Types].xml', content: Buffer.from('<Types/>') },
+    { name: 'xl/workbook.xml', content: Buffer.from('<workbook/>') },
+  ]);
+  sizeMismatchZip.writeUInt32LE(999, 22); // local uncompressed mismatch vs central 8
+  await assert.rejects(() => parseAndValidateExcelImport(sizeMismatchZip), /size mismatch/i);
+
+  // Bit-3 data descriptor flag set (0x0008): valid template with bit-3 local zeros must still pass safety check
+  const tplBuf = Buffer.from(await buildMedicineImportTemplateBuffer());
+  const tplEocd = eocdOffsetFor(tplBuf);
+  const tplCd = tplBuf.readUInt32LE(tplEocd + 16);
+  const firstLocalOff = tplBuf.readUInt32LE(tplCd + 42);
+  tplBuf.writeUInt16LE(tplBuf.readUInt16LE(firstLocalOff + 6) | 0x0008, firstLocalOff + 6);
+  tplBuf.writeUInt32LE(0, firstLocalOff + 18);
+  tplBuf.writeUInt32LE(0, firstLocalOff + 22);
+  const bit3Preview = await parseAndValidateExcelImport(tplBuf);
+  assert.equal(bit3Preview.length, 1);
+  assert.equal(bit3Preview[0].errors.length, 0);
+});
+
+test('H-01 & H-02: Wholesale cost/COGS and cross-domain report redaction across SQL, JSON routes, and Excel export', async () => {
+  const db = await getDb();
+  const adminRow = (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+  const admin = (await loadAuthUserById(adminRow.id))!;
+
+  // Create dedicated roles/users for exact boundary checks:
+  // 1) Cashier-like user (pos.create, pos.return, pos.view_sales, inventory.view, NO reports.profit)
+  // 2) Report-view-only user (reports.view, NO reports.profit / purchases.view / expenses.manage)
+  // 3) Report+Purchases user (reports.view, purchases.view, NO reports.profit / expenses.manage)
+  const cashierRole = await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE name = 'POS Cashier'");
+  assert.ok(cashierRole);
+
+  const h01CashierId = crypto.randomUUID();
+  const h01CashierHash = await hashPassword('CashierPass1!');
+  const ts = new Date().toISOString();
+  await db.execute(
+    `INSERT INTO users (id, username, full_name, role_id, password_hash, is_super_admin, is_active, must_change_password, created_at, updated_at)
+     VALUES ($1, 'h01_cashier', 'H01 Cashier', $2, $3, FALSE, TRUE, FALSE, $4, $4)`,
+    [h01CashierId, cashierRole!.id, h01CashierHash, ts]
+  );
+  await db.execute(
+    `INSERT INTO user_permission_overrides (user_id, permission_code, effect, reason, updated_at)
+     VALUES ($1, 'sales.return', 'ALLOW', 'H01 return redaction test', $2)`,
+    [h01CashierId, ts]
+  );
+
+  const reportOnlyRoleId = crypto.randomUUID();
+  await db.execute(
+    `INSERT INTO roles (id, name, description, is_system, created_at)
+     VALUES ($1, 'H02ReportOnly', 'Only reports.view', FALSE, $2)`,
+    [reportOnlyRoleId, ts]
+  );
+  await db.execute('INSERT INTO role_permissions (role_id, permission_code) VALUES ($1, $2)', [
+    reportOnlyRoleId,
+    'reports.view',
+  ]);
+  const reportOnlyUserId = crypto.randomUUID();
+  await db.execute(
+    `INSERT INTO users (id, username, full_name, role_id, password_hash, is_super_admin, is_active, must_change_password, created_at, updated_at)
+     VALUES ($1, 'h02_report_only', 'H02 Report Only', $2, $3, FALSE, TRUE, FALSE, $4, $4)`,
+    [reportOnlyUserId, reportOnlyRoleId, h01CashierHash, ts]
+  );
+
+  const reportPurchRoleId = crypto.randomUUID();
+  await db.execute(
+    `INSERT INTO roles (id, name, description, is_system, created_at)
+     VALUES ($1, 'H02ReportPurch', 'reports.view + purchases.view', FALSE, $2)`,
+    [reportPurchRoleId, ts]
+  );
+  await db.execute('INSERT INTO role_permissions (role_id, permission_code) VALUES ($1, $2), ($1, $3)', [
+    reportPurchRoleId,
+    'reports.view',
+    'purchases.view',
+  ]);
+  const reportPurchUserId = crypto.randomUUID();
+  await db.execute(
+    `INSERT INTO users (id, username, full_name, role_id, password_hash, is_super_admin, is_active, must_change_password, created_at, updated_at)
+     VALUES ($1, 'h02_report_purch', 'H02 Report Purchases', $2, $3, FALSE, TRUE, FALSE, $4, $4)`,
+    [reportPurchUserId, reportPurchRoleId, h01CashierHash, ts]
+  );
+
+  // Ensure an expense row exists so report redaction is tested against real data
+  const expCat = (await db.queryOne<{ id: string }>('SELECT id FROM expense_categories LIMIT 1'))!;
+  await createExpense(admin, {
+    categoryId: expCat.id,
+    name: 'H02 Confidential Expense',
+    amount: '42.00',
+    paymentMethod: 'BANK',
+  });
+
+  // Start ephemeral HTTP server
+  const app = express();
+  app.use(express.json({ limit: '12mb' }));
+  app.use(cookieParser());
+  app.use(resolveSessionMiddleware);
+  app.use('/api', buildApiRouter());
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (res.headersSent) return;
+    const sanitized = sanitizeHttpError(err);
+    res.status(sanitized.status).json({ error: sanitized.message });
+  });
+
+  const srv = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = srv.address() as import('node:net').AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const loginAs = async (username: string, password: string) => {
+      const res = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest' },
+        body: JSON.stringify({ username, password }),
+      });
+      assert.equal(res.status, 200);
+      return res.headers.get('set-cookie')!.split(';')[0];
+    };
+
+    const cashierCookie = await loginAs('h01_cashier', 'CashierPass1!');
+    const reportOnlyCookie = await loginAs('h02_report_only', 'CashierPass1!');
+    const reportPurchCookie = await loginAs('h02_report_purch', 'CashierPass1!');
+
+    // Login as admin (note password might have changed earlier in suite; fetch or reset a temp super-admin)
+    const h01AdminId = crypto.randomUUID();
+    const superRole = (await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE name = 'Super Admin'"))!;
+    await db.execute(
+      `INSERT INTO users (id, username, full_name, role_id, password_hash, is_super_admin, is_active, must_change_password, created_at, updated_at)
+       VALUES ($1, 'h01_admin', 'H01 Admin', $2, $3, TRUE, TRUE, FALSE, $4, $4)`,
+      [h01AdminId, superRole.id, h01CashierHash, ts]
+    );
+    const adminCookie = await loginAs('h01_admin', 'CashierPass1!');
+
+    // H-01: GET /api/medicines & /api/inventory for Cashier vs Admin
+    const medCashierRes = await fetch(`${baseUrl}/api/medicines`, { headers: { Cookie: cashierCookie } });
+    assert.equal(medCashierRes.status, 200);
+    const medCashier = (await medCashierRes.json()) as {
+      medicines: Array<{ batches: Array<Record<string, unknown>> }>;
+    };
+    const sampleBatchCashier = medCashier.medicines.flatMap((m) => m.batches).find(Boolean);
+    assert.ok(sampleBatchCashier);
+    assert.equal('purchase_cost_per_base' in sampleBatchCashier, false);
+
+    const medAdminRes = await fetch(`${baseUrl}/api/medicines`, { headers: { Cookie: adminCookie } });
+    assert.equal(medAdminRes.status, 200);
+    const medAdmin = (await medAdminRes.json()) as {
+      medicines: Array<{ batches: Array<Record<string, unknown>> }>;
+    };
+    const sampleBatchAdmin = medAdmin.medicines.flatMap((m) => m.batches).find(Boolean);
+    assert.ok(sampleBatchAdmin);
+    assert.equal('purchase_cost_per_base' in sampleBatchAdmin, true);
+
+    const invCashierRes = await fetch(`${baseUrl}/api/inventory`, { headers: { Cookie: cashierCookie } });
+    assert.equal(invCashierRes.status, 200);
+    const invCashier = (await invCashierRes.json()) as {
+      batches: Array<Record<string, unknown>>;
+      movements: Array<Record<string, unknown>>;
+    };
+    if (invCashier.batches.length > 0) {
+      assert.equal('purchase_cost_per_base' in invCashier.batches[0], false);
+    }
+    if (invCashier.movements.length > 0) {
+      assert.equal('cost_per_base_snapshot' in invCashier.movements[0], false);
+    }
+
+    // H-01: POST /api/sales & POST /api/sales-returns & GET /api/sales strip COGS for Cashier
+    const invAdminRes = await fetch(`${baseUrl}/api/inventory`, { headers: { Cookie: adminCookie } });
+    const invAdmin = (await invAdminRes.json()) as {
+      batches: Array<{ id: string; medicine_id: string; current_qty_base: string; selling_price_per_base: string }>;
+    };
+    const activeBatch = invAdmin.batches.find((b) => Number(b.current_qty_base) >= 5)!;
+    const baseUnit = (await db.queryOne<{ id: string }>(
+      'SELECT id FROM medicine_units WHERE medicine_id = $1 AND is_base = TRUE LIMIT 1',
+      [activeBatch.medicine_id]
+    ))!;
+
+    await fetch(`${baseUrl}/api/cash-sessions/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'MediNest', Cookie: cashierCookie },
+      body: JSON.stringify({ openingBalance: '100.00', counterCode: 'COUNTER-1' }),
+    });
+
+    const unitPriceStr = Number(activeBatch.selling_price_per_base).toFixed(2);
+    const totalPaidStr = (Number(unitPriceStr) * 2).toFixed(2);
+    const saleRes = await fetch(`${baseUrl}/api/sales`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'MediNest',
+        'Idempotency-Key': crypto.randomUUID(),
+        Cookie: cashierCookie,
+      },
+      body: JSON.stringify({
+        counterCode: 'COUNTER-1',
+        payments: [{ method: 'CASH', amount: totalPaidStr }],
+        lines: [{ medicineId: activeBatch.medicine_id, unitId: baseUnit.id, quantityInput: '2', unitPrice: unitPriceStr }],
+      }),
+    });
+    assert.equal(saleRes.status, 201);
+    const saleBody = (await saleRes.json()) as Record<string, unknown>;
+    assert.equal('totalCogs' in saleBody, false);
+
+    const salesListCashier = (await (
+      await fetch(`${baseUrl}/api/sales`, { headers: { Cookie: cashierCookie } })
+    ).json()) as {
+      sales: Array<Record<string, unknown> & { lines: Array<Record<string, unknown> & { allocations: Array<Record<string, unknown>> }> }>;
+    };
+    const createdSaleRow = salesListCashier.sales.find((s) => s.id === saleBody.saleId)!;
+    assert.ok(createdSaleRow);
+    assert.equal('total_cogs' in createdSaleRow, false);
+    const createdSaleLine = createdSaleRow.lines[0];
+    assert.ok(createdSaleLine);
+    assert.equal('cogs_total' in createdSaleLine, false);
+    const createdAlloc = createdSaleLine.allocations[0];
+    assert.ok(createdAlloc);
+    assert.equal('cost_per_base_snapshot' in createdAlloc, false);
+    assert.equal('cogs_total' in createdAlloc, false);
+
+    const retRes = await fetch(`${baseUrl}/api/sales-returns`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'MediNest',
+        'Idempotency-Key': crypto.randomUUID(),
+        Cookie: cashierCookie,
+      },
+      body: JSON.stringify({
+        saleId: saleBody.saleId,
+        settlementType: 'CASH_REFUND',
+        counterCode: 'COUNTER-1',
+        reason: 'H01 partial return test',
+        lines: [{ saleLineId: createdSaleLine.id, qtyBase: '1', disposition: 'RESTOCK_SELLABLE' }],
+      }),
+    });
+    assert.equal(retRes.status, 201);
+    const retBody = (await retRes.json()) as Record<string, unknown>;
+    assert.equal('totalCogsReversed' in retBody, false);
+
+    const salesAfterReturnCashier = (await (
+      await fetch(`${baseUrl}/api/sales`, { headers: { Cookie: cashierCookie } })
+    ).json()) as {
+      returns: Array<Record<string, unknown> & { lines: Array<Record<string, unknown>> }>;
+    };
+    assert.equal('total_cogs_reversed' in salesAfterReturnCashier.returns[0], false);
+    assert.equal('cogs_reversed' in salesAfterReturnCashier.returns[0].lines[0], false);
+
+    // Admin still gets COGS fields intact on GET /api/sales
+    const salesListAdmin = (await (
+      await fetch(`${baseUrl}/api/sales`, { headers: { Cookie: adminCookie } })
+    ).json()) as {
+      sales: Array<Record<string, unknown> & { lines: Array<Record<string, unknown> & { allocations: Array<Record<string, unknown>> }> }>;
+      returns: Array<Record<string, unknown> & { lines: Array<Record<string, unknown>> }>;
+    };
+    assert.equal('total_cogs' in salesListAdmin.sales[0], true);
+    assert.equal('cogs_total' in salesListAdmin.sales[0].lines[0], true);
+    assert.equal('cost_per_base_snapshot' in salesListAdmin.sales[0].lines[0].allocations[0], true);
+    assert.equal('total_cogs_reversed' in salesListAdmin.returns[0], true);
+    assert.equal('cogs_reversed' in salesListAdmin.returns[0].lines[0], true);
+
+    // H-02: /api/reports & /api/reports/export strict domain & profit scoping
+    const repOnlyRes = await fetch(`${baseUrl}/api/reports`, { headers: { Cookie: reportOnlyCookie } });
+    assert.equal(repOnlyRes.status, 200);
+    const repOnly = (await repOnlyRes.json()) as {
+      access: { profit: boolean; purchases: boolean; expenses: boolean };
+      profitSummary: Record<string, unknown>;
+      purchaseRows: unknown[];
+      expensesRows: unknown[];
+      salesByMedicine: Array<Record<string, unknown>>;
+      inventoryValuation: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(repOnly.access, { profit: false, purchases: false, expenses: false });
+    assert.equal(repOnly.purchaseRows.length, 0);
+    assert.equal(repOnly.expensesRows.length, 0);
+    assert.equal(repOnly.profitSummary.totalExpenses, 'RESTRICTED');
+    assert.equal(repOnly.profitSummary.grossProfit, 'RESTRICTED');
+    assert.equal(repOnly.profitSummary.netProfit, 'RESTRICTED');
+    if (repOnly.salesByMedicine.length > 0) {
+      assert.equal('total_cogs' in repOnly.salesByMedicine[0], false);
+    }
+    if (repOnly.inventoryValuation.length > 0) {
+      assert.equal('cost_valuation' in repOnly.inventoryValuation[0], false);
+    }
+
+    const repOnlyXlsxRes = await fetch(`${baseUrl}/api/reports/export`, { headers: { Cookie: reportOnlyCookie } });
+    assert.equal(repOnlyXlsxRes.status, 200);
+    const repOnlyWb = new ExcelJS.Workbook();
+    await repOnlyWb.xlsx.load(Buffer.from(await repOnlyXlsxRes.arrayBuffer()) as unknown as Parameters<typeof repOnlyWb.xlsx.load>[0]);
+    const repOnlySheets = repOnlyWb.worksheets.map((w) => w.name);
+    assert.equal(repOnlySheets.includes('Profit_Summary'), false);
+    assert.equal(repOnlySheets.includes('Purchases'), false);
+    assert.equal(repOnlySheets.includes('Expenses'), false);
+    assert.equal(repOnlySheets.includes('Sales_Summary'), true);
+
+    // Report+Purchases user gets Purchases sheet, but still NO Profit_Summary or Expenses sheet
+    const repPurchXlsxRes = await fetch(`${baseUrl}/api/reports/export`, { headers: { Cookie: reportPurchCookie } });
+    assert.equal(repPurchXlsxRes.status, 200);
+    const repPurchWb = new ExcelJS.Workbook();
+    await repPurchWb.xlsx.load(Buffer.from(await repPurchXlsxRes.arrayBuffer()) as unknown as Parameters<typeof repPurchWb.xlsx.load>[0]);
+    const repPurchSheets = repPurchWb.worksheets.map((w) => w.name);
+    assert.equal(repPurchSheets.includes('Purchases'), true);
+    assert.equal(repPurchSheets.includes('Profit_Summary'), false);
+    assert.equal(repPurchSheets.includes('Expenses'), false);
+
+    // Admin sees full Excel workbook
+    const repAdminXlsxRes = await fetch(`${baseUrl}/api/reports/export`, { headers: { Cookie: adminCookie } });
+    assert.equal(repAdminXlsxRes.status, 200);
+    const repAdminWb = new ExcelJS.Workbook();
+    await repAdminWb.xlsx.load(Buffer.from(await repAdminXlsxRes.arrayBuffer()) as unknown as Parameters<typeof repAdminWb.xlsx.load>[0]);
+    const repAdminSheets = repAdminWb.worksheets.map((w) => w.name);
+    assert.equal(repAdminSheets.includes('Profit_Summary'), true);
+    assert.equal(repAdminSheets.includes('Purchases'), true);
+    assert.equal(repAdminSheets.includes('Expenses'), true);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('H-03 & H-05: Backup concurrency mutex, cross-type retention, PRE_RESTORE preservation, disk-space pre-checks, and AUTO_DAILY scheduler', async () => {
+  const h03DbName = `medinest_h03_${process.pid}_${Date.now()}`;
+  await withAdminPgClient(async (client) => {
+    await client.query(`DROP DATABASE IF EXISTS "${h03DbName}" WITH (FORCE)`);
+    await client.query(`CREATE DATABASE "${h03DbName}"`);
+  });
+
+  const savedPgDb = process.env.PGDATABASE;
+  const savedAutoEnabled = process.env.AUTO_BACKUP_ENABLED;
+  const savedAutoHour = process.env.AUTO_BACKUP_HOUR;
+  await closeDb();
+  process.env.PGDATABASE = h03DbName;
+
+  try {
+    const db = await getDb();
+    await seedDatabaseIfEmpty();
+    const adminRow = (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE username = 'admin'"))!;
+    const admin = (await loadAuthUserById(adminRow.id))!;
+
+    // Lower retention threshold to 3 so we can verify cross-type retention quickly
+    await db.execute('UPDATE pharmacy_settings SET backup_retention_count = 3 WHERE id = 1');
+
+    // 1. Concurrent backup mutex (two simultaneous backups -> 1 succeeds, 1 throws 409) & backup-vs-restore lock
+    let pauseResolved = false;
+    let releasePause!: () => void;
+    const pauseGate = new Promise<void>((resolve) => {
+      releasePause = () => {
+        pauseResolved = true;
+        resolve();
+      };
+    });
+    let insideBackupCheckRestoreRejected = false;
+    let insideBackupLockActive = false;
+
+    const firstBackupPromise = createVerifiedBackup(admin, 'MANUAL', {
+      onBeforePgDump: async () => {
+        insideBackupLockActive = isBackupRestoreInProgress();
+        await assert.rejects(
+          () => createVerifiedBackup(admin, 'MANUAL'),
+          (err: unknown) => {
+            const e = err as Error & { statusCode?: number };
+            assert.equal(e.statusCode, 409);
+            assert.match(e.message, /already in progress/i);
+            return true;
+          }
+        );
+        try {
+          await restoreFromBackup(admin, 'nonexistent-id');
+        } catch (err) {
+          const e = err as Error & { statusCode?: number };
+          if (e.statusCode === 409 && /already in progress/i.test(e.message)) {
+            insideBackupCheckRestoreRejected = true;
+          }
+        }
+        if (!pauseResolved) releasePause();
+        await pauseGate;
+      },
+    });
+    const firstBkp = await firstBackupPromise;
+    assert.equal(insideBackupLockActive, true);
+    assert.equal(insideBackupCheckRestoreRejected, true);
+    assert.equal(isBackupRestoreInProgress(), false);
+
+    // 2. Disk space pre-check (507) on backup & restore BEFORE touching DB / staging / maintenance mode
+    await assert.rejects(
+      () => createVerifiedBackup(admin, 'MANUAL', { availableDiskBytesOverride: 1024 }),
+      (err: unknown) => {
+        const e = err as Error & { statusCode?: number };
+        assert.equal(e.statusCode, 507);
+        assert.match(e.message, /Insufficient free disk space/i);
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => restoreFromBackup(admin, firstBkp.id, { availableDiskBytesOverride: 1024 }),
+      (err: unknown) => {
+        const e = err as Error & { statusCode?: number };
+        assert.equal(e.statusCode, 507);
+        assert.match(e.message, /Insufficient free disk space/i);
+        return true;
+      }
+    );
+    assert.equal(isDbMaintenanceMode(), false);
+    assert.equal(isBackupRestoreInProgress(), false);
+
+    // 3. H-05 Automated daily AUTO_DAILY scheduler behavior
+    process.env.AUTO_BACKUP_ENABLED = 'false';
+    assert.equal(isAutoBackupEnabled(), false);
+    assert.deepEqual(await ensureDailyAutoBackup(), { status: 'DISABLED' });
+
+    process.env.AUTO_BACKUP_ENABLED = 'true';
+    process.env.AUTO_BACKUP_HOUR = '23';
+    assert.equal(getAutoBackupHour(), 23);
+    const morningCheck = await ensureDailyAutoBackup({ now: new Date(2026, 5, 1, 9, 0, 0) });
+    assert.equal(morningCheck.status, 'BEFORE_SCHEDULE');
+
+    process.env.AUTO_BACKUP_HOUR = '0';
+    const createdAuto = await ensureDailyAutoBackup({ now: new Date() });
+    assert.equal(createdAuto.status, 'CREATED');
+    assert.ok(createdAuto.backupId);
+
+    // Repeat call on same day is idempotent
+    const repeatAuto = await ensureDailyAutoBackup({ now: new Date() });
+    assert.equal(repeatAuto.status, 'ALREADY_EXISTS');
+    assert.equal(repeatAuto.backupId, createdAuto.backupId);
+
+    // 4. Cross-type retention isolation: 4 MANUAL backups prune oldest MANUAL (leaving 3 MANUAL) without deleting AUTO_DAILY!
+    for (let i = 0; i < 3; i++) {
+      await createVerifiedBackup(admin, 'MANUAL');
+    }
+    const afterManualPrune = await db.query<{ id: string; backup_type: string }>(
+      "SELECT id, backup_type FROM backup_records WHERE status = 'VERIFIED'"
+    );
+    const manualCount = afterManualPrune.filter((b) => b.backup_type === 'MANUAL').length;
+    const autoCount = afterManualPrune.filter((b) => b.backup_type === 'AUTO_DAILY').length;
+    assert.equal(manualCount, 3);
+    assert.equal(autoCount, 1);
+    const survivingManual = afterManualPrune.find((b) => b.backup_type === 'MANUAL')!;
+
+    // 5. Restore older MANUAL backup preserves PRE_RESTORE record & target record in backup_records (no orphaned .dump!)
+    const restoreRes = await restoreFromBackup(admin, survivingManual.id);
+    assert.equal(restoreRes.integrity, 'ok');
+    assert.equal(isDbMaintenanceMode(), false);
+
+    const dbAfterRestore = await getDb();
+    const preRestoreRow = await dbAfterRestore.queryOne<{ id: string; backup_type: string; status: string }>(
+      "SELECT id, backup_type, status FROM backup_records WHERE filename = $1 AND backup_type = 'PRE_RESTORE'",
+      [restoreRes.preRestoreBackup]
+    );
+    assert.ok(preRestoreRow, 'PRE_RESTORE snapshot record must remain registered in backup_records after restore');
+    assert.equal(preRestoreRow!.status, 'VERIFIED');
+  } finally {
+    if (savedAutoEnabled === undefined) delete process.env.AUTO_BACKUP_ENABLED;
+    else process.env.AUTO_BACKUP_ENABLED = savedAutoEnabled;
+    if (savedAutoHour === undefined) delete process.env.AUTO_BACKUP_HOUR;
+    else process.env.AUTO_BACKUP_HOUR = savedAutoHour;
+    await closeDb();
+    process.env.PGDATABASE = savedPgDb;
+    await withAdminPgClient(async (client) => {
+      await client.query(`DROP DATABASE IF EXISTS "${h03DbName}" WITH (FORCE)`);
+    });
+  }
+});
 

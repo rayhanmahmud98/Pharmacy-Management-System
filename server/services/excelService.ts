@@ -31,8 +31,12 @@ export function sanitizeCellForExport(value: unknown): string | number | boolean
     return Number.isNaN(value.getTime()) ? '' : value;
   }
   const str = typeof value === 'string' ? value : String(value);
-  // Neutralize spreadsheet formula prefixes (=, @, tab, CR, or +/- followed by non-numeric formula expressions)
-  if (/^[=@\t\r]|^[+-](?!\d+(?:\.\d+)?$)/.test(str)) {
+  // Neutralize spreadsheet formula prefixes including after leading whitespace/control/zero-width chars or newlines
+  if (
+    /^[=@\t\r]|^[+-](?!\d+(?:\.\d+)?$)|^[\s\u00a0\ufeff\u200b-\u200f\x00-\x1f]+[=+\-@]|[\r\n][\s\u00a0\ufeff\u200b-\u200f\x00-\x1f]*[=+\-@]/.test(
+      str
+    )
+  ) {
     return `'${str}`;
   }
   return str;
@@ -104,6 +108,7 @@ export function validateXlsxBufferSafety(buffer: Buffer): void {
   let totalUncompressed = 0;
   let hasContentTypes = false;
   let hasWorkbookXml = false;
+  const seenEntries = new Set<string>();
 
   for (let i = 0; i < entryCount; i++) {
     if (cursor + 46 > cdOffset + cdSize) {
@@ -113,6 +118,7 @@ export function validateXlsxBufferSafety(buffer: Buffer): void {
       throw new Error('Malformed .xlsx workbook: invalid central directory signature');
     }
 
+    const cdFlags = buffer.readUInt16LE(cursor + 8);
     const compressionMethod = buffer.readUInt16LE(cursor + 10);
     const compressedSize = buffer.readUInt32LE(cursor + 20);
     const declaredUncompressed = buffer.readUInt32LE(cursor + 24);
@@ -128,15 +134,25 @@ export function validateXlsxBufferSafety(buffer: Buffer): void {
     }
 
     const rawName = buffer.subarray(nameStart, nameStart + fileNameLen).toString('utf8');
-    if (rawName.includes('\0') || rawName.length > 512) {
+    if (!rawName || rawName.includes('\0') || rawName.length > 512) {
       throw new Error('Malformed .xlsx workbook: unsafe internal entry name');
     }
     const normalizedName = rawName.replace(/\\/g, '/');
-    if (normalizedName.startsWith('/') || normalizedName.split('/').includes('..')) {
+    const trimmedDirName = normalizedName.endsWith('/') ? normalizedName.slice(0, -1) : normalizedName;
+    const pathSegments = trimmedDirName ? trimmedDirName.split('/') : [];
+    if (
+      normalizedName.startsWith('/') ||
+      pathSegments.some((seg) => seg === '' || seg === '.' || seg === '..')
+    ) {
       throw new Error('Malformed .xlsx workbook: path traversal detected in archive');
     }
 
     const lowerName = normalizedName.toLowerCase();
+    if (seenEntries.has(lowerName)) {
+      throw new Error('Malformed .xlsx workbook: duplicate entry detected in archive');
+    }
+    seenEntries.add(lowerName);
+
     if (
       /(^|\/)vbaproject[^/]*\.bin$/i.test(lowerName) ||
       /^xl\/(activex|embeddings|macrosheets)\//i.test(lowerName) ||
@@ -152,15 +168,38 @@ export function validateXlsxBufferSafety(buffer: Buffer): void {
       throw new Error('Excel workbook contains an oversized entry');
     }
 
-    // Verify local file header bounds and bound-checked inflate to block forged-size ZIP bombs
+    // Verify local file header bounds, central/local header consistency, and bound-checked inflate
     if (localHeaderOffset + 30 > cdOffset) {
       throw new Error('Malformed .xlsx workbook: invalid local file offset');
     }
     if (buffer.readUInt32LE(localHeaderOffset) !== ZIP_LOCAL_HEADER_SIG) {
       throw new Error('Malformed .xlsx workbook: invalid local entry signature');
     }
+    const localFlags = buffer.readUInt16LE(localHeaderOffset + 6);
+    const localMethod = buffer.readUInt16LE(localHeaderOffset + 8);
+    const localCompressedSize = buffer.readUInt32LE(localHeaderOffset + 18);
+    const localUncompressedSize = buffer.readUInt32LE(localHeaderOffset + 22);
     const localNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+    if (localHeaderOffset + 30 + localNameLen + localExtraLen > cdOffset) {
+      throw new Error('Malformed .xlsx workbook: local header exceeds archive bounds');
+    }
+    const localRawName = buffer
+      .subarray(localHeaderOffset + 30, localHeaderOffset + 30 + localNameLen)
+      .toString('utf8');
+    if (localNameLen !== fileNameLen || localRawName !== rawName) {
+      throw new Error('Malformed .xlsx workbook: local and central entry filename mismatch');
+    }
+    if (localMethod !== compressionMethod) {
+      throw new Error('Malformed .xlsx workbook: local and central compression method mismatch');
+    }
+    const usesDataDescriptor = (localFlags & 0x0008) !== 0 || (cdFlags & 0x0008) !== 0;
+    if (!usesDataDescriptor) {
+      if (localCompressedSize !== compressedSize || localUncompressedSize !== declaredUncompressed) {
+        throw new Error('Malformed .xlsx workbook: local and central entry size mismatch');
+      }
+    }
+
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > cdOffset) {
@@ -182,10 +221,18 @@ export function validateXlsxBufferSafety(buffer: Buffer): void {
         throw new Error('Malformed .xlsx workbook: corrupted compressed entry');
       }
       actualUncompressed = inflated.length;
+      if (actualUncompressed !== declaredUncompressed) {
+        throw new Error('Malformed .xlsx workbook: entry uncompressed size header mismatch');
+      }
       if (actualUncompressed > 1024 * 1024 && actualUncompressed / Math.max(compressedSize, 1) > 100) {
         throw new Error('Excel workbook rejected: suspicious compression ratio detected');
       }
-    } else if (compressionMethod !== 0 && compressedSize > 0) {
+    } else if (compressionMethod === 0) {
+      if (compressedSize !== declaredUncompressed) {
+        throw new Error('Malformed .xlsx workbook: stored entry size mismatch');
+      }
+      actualUncompressed = compressedSize;
+    } else if (compressedSize > 0) {
       throw new Error('Unsupported compression method inside .xlsx workbook');
     }
 

@@ -1,6 +1,6 @@
 # MediNest — Windows Production Deployment, Storage, Security & Recovery Guide
 
-This guide covers end-to-end production deployment of **MediNest** on a Windows Host PC serving multiple counter PCs on a local area network (LAN), backed by a central **PostgreSQL 15+** database.
+This guide covers end-to-end production deployment of **MediNest** on a Windows Host PC serving multiple counter PCs on a local area network (LAN), backed by a central **PostgreSQL 15+** database. For hardware sizing, USB barcode scanner testing, receipt printer compatibility, staff onboarding, and the 5-stage controlled pharmacy pilot checklists, see [`docs/PHASE7_PILOT_RUNBOOK.md`](./PHASE7_PILOT_RUNBOOK.md).
 
 ---
 
@@ -40,17 +40,20 @@ This guide covers end-to-end production deployment of **MediNest** on a Windows 
    PG_CONNECT_RETRIES=6
 
    PHARMACY_DATA_DIR=C:\ProgramData\MediNest
+   AUTO_BACKUP_ENABLED=true
+   AUTO_BACKUP_HOUR=2
+   MIN_BACKUP_FREE_BYTES=33554432
    # Optional if PostgreSQL bin is in a non-default location:
    # PG_BIN_DIR=C:\Program Files\PostgreSQL\15\bin
    ```
    > Only set `COOKIE_SECURE=true` and `TRUST_PROXY=true` if terminating HTTPS behind a trusted local reverse proxy (Caddy/Nginx/IIS). On direct HTTP LAN, keep both `false`.
 5. **Install Dependencies & Build Production Frontend**:
-   From `C:\MediNest`:
+   From `C:\MediNest` (using the committed `package-lock.json` for deterministic dependency versions):
    ```powershell
-   npm ci --omit=dev
-   # Or if vite devDependency is needed for building:
-   npm install
+   npm ci
    npm run build
+   # Optional if removing devDependencies after building on an offline target:
+   # npm prune --omit=dev
    ```
 6. **Verify First Startup**:
    Run a quick foreground test:
@@ -108,7 +111,7 @@ Once installed with `tools\windows-install-service.ps1`, manage `MediNestServer`
    - Counter PCs connect via `http://192.168.1.25:3000` (or internal hostname if local DNS resolves cleanly).
    - `getLanUrls()` automatically ignores `169.254.x.x` link-local APIPA addresses and prioritizes RFC1918 LAN IPv4 addresses.
 2. **Windows Defender Firewall Rules**:
-   - **Allow**: Inbound TCP port `3000` scoped to `-Profile Private` (LAN subnet only).
+   - **Allow**: Inbound TCP port `3000` scoped to `-Profile Private -RemoteAddress LocalSubnet` (pharmacy LAN subnet only).
    - **Do NOT expose**: PostgreSQL TCP port `5432` to Public or external LAN networks unless remote DB tools are strictly required over a segmented admin VLAN.
    - Verify active rules:
      ```powershell
@@ -136,9 +139,10 @@ Once installed with `tools\windows-install-service.ps1`, manage `MediNestServer`
 - All financial ledger tables (`sales`, `purchases`, `payments`, `stock_movements`, `audit_logs`) are retained permanently for regulatory and accounting integrity.
 
 ### On-Site & Off-Site Backup Strategy
-1. **Verified On-Site Backups**:
-   - Created from **Admin -> Verified PostgreSQL Backups -> Create Verified Backup Now**.
-   - Runs `pg_dump --format=custom --no-owner --no-privileges --schema=public`, validates TOC with `pg_restore --list`, and stores streaming SHA-256 checksums in `backup_records`.
+1. **Verified On-Site Backups (Manual + Automated Daily)**:
+   - **Automated Daily Scheduler (`AUTO_DAILY`)**: Enabled by default (`AUTO_BACKUP_ENABLED=true`, `AUTO_BACKUP_HOUR=2`). MediNest checks at startup and hourly thereafter; once the scheduled hour is reached (or immediately upon morning startup if the server was powered off overnight), it automatically creates one verified `AUTO_DAILY` `pg_dump` archive for the day.
+   - **Manual On-Demand Backups (`MANUAL`)**: Triggered anytime from **Admin -> Verified PostgreSQL Backups -> Create Verified Backup Now**.
+   - Every backup runs `pg_dump --format=custom --no-owner --no-privileges --schema=public`, enforces a pre-dump free disk space check (`MIN_BACKUP_FREE_BYTES`, default `32 MB` or `50%` of live DB size), validates TOC with `pg_restore --list`, stores streaming SHA-256 checksums in `backup_records`, and prunes retention independently per `backup_type` so `PRE_RESTORE` snapshots never evict `MANUAL` or `AUTO_DAILY` backups.
 2. **Automated Daily Off-Site Sync (USB / NAS / Network Share)**:
    - Schedule `tools\windows-backup-offsite.ps1` once daily in Windows Task Scheduler (e.g., 23:30 after pharmacy close):
      ```powershell
@@ -147,7 +151,7 @@ Once installed with `tools\windows-install-service.ps1`, manage `MediNestServer`
    - Copies `.dump` files atomically via `.tmp`, verifies SHA-256 parity on destination, writes `.sha256` sidecars, and retains the newest 30 archives off-site.
 3. **Low-Disk Space Prevention**:
    - Maintain at least **20% or ≥ 10 GB free SSD space** on both `C:\` and your off-site drive.
-   - If disk becomes full during `pg_dump`, temporary dump files are cleaned up automatically, a `FAILED` record + audit event is recorded, and the live database stays unaffected.
+   - Before running `pg_dump` or `pg_restore` staging, MediNest checks free filesystem bytes via `statfs` and rejects with HTTP `507` before entering maintenance mode or touching the database. Temporary dump files are cleaned up automatically and the live database stays unaffected.
 
 ---
 

@@ -54,7 +54,7 @@ export interface Batch {
   supplier_name?: string;
   purchase_id: string | null;
   received_date: string;
-  purchase_cost_per_base: string;
+  purchase_cost_per_base?: string;
   selling_price_per_base: string;
   initial_qty_base: string;
   current_qty_base: string;
@@ -111,7 +111,7 @@ export interface SaleLineDetail {
   gross_total: string;
   line_discount: string;
   line_total: string;
-  cogs_total: string;
+  cogs_total?: string;
   returned_qty_base: number;
   allocations: Array<{
     id: string;
@@ -119,8 +119,8 @@ export interface SaleLineDetail {
     batch_number: string;
     expiry_date: string;
     qty_base: string;
-    cost_per_base_snapshot: string;
-    cogs_total: string;
+    cost_per_base_snapshot?: string;
+    cogs_total?: string;
     is_manual_override: boolean | number;
     override_reason: string;
   }>;
@@ -141,7 +141,7 @@ export interface SaleRecord {
   paid_amount: string;
   due_amount: string;
   advance_applied?: string;
-  total_cogs: string;
+  total_cogs?: string;
   notes: string;
   cashier_name: string;
   created_at: string;

@@ -16,6 +16,9 @@ export const ReceiptPrintModal: React.FC<Props> = ({ sale, settings, onClose }) 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+      <style>{`@media print { @page { size: ${
+        format === 'THERMAL_80MM' ? '80mm auto' : format === 'A4' ? 'A4 portrait' : 'A5 portrait'
+      }; margin: ${format === 'THERMAL_80MM' ? '2mm' : '8mm'}; } }`}</style>
       <div className="bg-white border border-slate-200 rounded-lg w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 border-b border-slate-200 bg-slate-50">
           <div className="flex flex-wrap items-center gap-3">

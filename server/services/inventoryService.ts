@@ -13,7 +13,12 @@ import { recordAudit } from '../audit.ts';
 import type { AuthUser } from '../auth.ts';
 import { d, qty, ratio, roundQty, validateQuantityInput } from '../../src/shared/decimalMath.ts';
 
-export async function listMedicines(search = '', includeInactive = false) {
+export async function listMedicines(
+  search = '',
+  includeInactive = false,
+  options?: { includeCosts?: boolean }
+) {
+  const includeCosts = options?.includeCosts !== false;
   const db = await getDb();
   const term = `%${search.trim().toLowerCase()}%`;
   const activeClause = includeInactive ? '' : 'AND m.is_active = TRUE';
@@ -41,11 +46,17 @@ export async function listMedicines(search = '', includeInactive = false) {
 
   if (meds.length === 0) return [];
 
+  const batchCols = includeCosts
+    ? 'b.*, s.name AS supplier_name'
+    : `b.id, b.medicine_id, b.batch_number, b.expiry_date, b.supplier_id, b.purchase_id, b.received_date,
+       b.selling_price_per_base, b.initial_qty_base, b.current_qty_base, b.base_unit_name, b.status,
+       b.notes, b.created_at, b.updated_at, s.name AS supplier_name`;
+
   const medIds = meds.map((m) => String(m.id));
   const [allUnits, allBatches] = await Promise.all([
     db.query<Record<string, unknown>>('SELECT * FROM medicine_units WHERE medicine_id = ANY($1::text[])', [medIds]),
     db.query<Record<string, unknown>>(
-      `SELECT b.*, s.name AS supplier_name
+      `SELECT ${batchCols}
        FROM batches b
        LEFT JOIN suppliers s ON s.id = b.supplier_id
        WHERE b.medicine_id = ANY($1::text[])
@@ -107,6 +118,26 @@ export async function listMedicines(search = '', includeInactive = false) {
   });
 }
 
+function sanitizeSingleLineMedicineText(
+  raw: string | undefined,
+  label: string,
+  maxLen: number,
+  required = false
+): string {
+  const val = raw ?? '';
+  if (/[\x00-\x1f\x7f]/.test(val)) {
+    throw new Error(`${label} contains invalid control characters`);
+  }
+  const trimmed = val.trim();
+  if (required && !trimmed) {
+    throw new Error(`${label} is required`);
+  }
+  if (trimmed.length > maxLen) {
+    throw new Error(`${label} exceeds maximum length of ${maxLen} characters`);
+  }
+  return trimmed;
+}
+
 export async function createMedicine(
   user: AuthUser,
   input: {
@@ -134,22 +165,33 @@ export async function createMedicine(
   },
   existingTx?: DbExecutor
 ) {
-  if (!input.brandName?.trim() || !input.genericName?.trim() || !input.baseUnitName?.trim()) {
-    throw new Error('Brand name, generic name, and base stock unit are required');
-  }
+  const brandName = sanitizeSingleLineMedicineText(input.brandName, 'Brand name', 160, true);
+  const genericName = sanitizeSingleLineMedicineText(input.genericName, 'Generic name', 160, true);
+  const baseUnit = sanitizeSingleLineMedicineText(input.baseUnitName, 'Base stock unit', 64, true);
+  const strength = sanitizeSingleLineMedicineText(input.strength, 'Strength', 64);
+  const dosageForm = sanitizeSingleLineMedicineText(input.dosageForm, 'Dosage form', 64);
+  const storageInfo = sanitizeSingleLineMedicineText(input.storageInfo, 'Storage info', 160);
+  const requestedMedCode = sanitizeSingleLineMedicineText(input.medicineCode, 'Medicine code', 64);
+  const barcode = sanitizeSingleLineMedicineText(input.barcode, 'Barcode', 64);
 
   const minStock = validateQuantityInput(input.minStockLevel ?? '0', 'Minimum stock level', { allowZero: true });
 
   return withTransaction(async (tx) => {
+    await tx.execute('SELECT pg_advisory_xact_lock(90421004)');
+
     const id = uuid();
     const ts = nowIso();
-    const baseUnit = input.baseUnitName.trim();
 
-    let medCode = (input.medicineCode || '').trim();
+    let medCode = requestedMedCode;
     if (!medCode) {
       medCode = await generateSequentialCode(tx, 'CODE-MED', 'MED', 4, 'medicines', 'medicine_code');
+    } else {
+      const dupCode = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM medicines WHERE LOWER(medicine_code) = LOWER($1) AND medicine_code != ''",
+        [medCode]
+      );
+      if (dupCode) throw new Error(`Medicine code '${medCode}' is already assigned to another medicine`);
     }
-    const barcode = (input.barcode || '').trim();
     if (barcode) {
       const dupBarcode = await tx.queryOne<{ id: string }>(
         "SELECT id FROM medicines WHERE LOWER(barcode) = LOWER($1) AND barcode != ''",
@@ -168,14 +210,14 @@ export async function createMedicine(
         id,
         medCode,
         barcode,
-        input.brandName.trim(),
-        input.genericName.trim(),
+        brandName,
+        genericName,
         (input.alternativeNames || '').trim(),
-        (input.strength || '').trim(),
-        (input.dosageForm || '').trim(),
+        strength,
+        dosageForm,
         input.categoryId || null,
         input.manufacturerId || null,
-        (input.storageInfo || '').trim(),
+        storageInfo,
         (input.description || '').trim(),
         baseUnit,
         minStock.toFixed(6),
@@ -195,7 +237,7 @@ export async function createMedicine(
 
     const seen = new Set([baseUnit.toLowerCase()]);
     for (const u of input.units || []) {
-      const name = u.unitName?.trim();
+      const name = sanitizeSingleLineMedicineText(u.unitName, 'Unit name', 64);
       if (!name || seen.has(name.toLowerCase())) continue;
       const conv = ratio(u.conversionToBase, `Conversion ratio for ${name}`);
       seen.add(name.toLowerCase());
@@ -214,7 +256,7 @@ export async function createMedicine(
       module: 'medicines',
       targetType: 'MEDICINE',
       targetId: id,
-      afterState: { medicineCode: medCode, barcode, brandName: input.brandName.trim(), baseUnit },
+      afterState: { medicineCode: medCode, barcode, brandName, baseUnit },
     });
 
     return id;
@@ -243,18 +285,38 @@ export async function updateMedicine(
   },
   existingTx?: DbExecutor
 ) {
-  if (!input.brandName?.trim() || !input.genericName?.trim()) {
-    throw new Error('Brand name and generic name are required');
-  }
+  const brandName = sanitizeSingleLineMedicineText(input.brandName, 'Brand name', 160, true);
+  const genericName = sanitizeSingleLineMedicineText(input.genericName, 'Generic name', 160, true);
+  const strength = sanitizeSingleLineMedicineText(input.strength, 'Strength', 64);
+  const dosageForm = sanitizeSingleLineMedicineText(input.dosageForm, 'Dosage form', 64);
+  const storageInfo = sanitizeSingleLineMedicineText(input.storageInfo, 'Storage info', 160);
   const minStock = validateQuantityInput(input.minStockLevel ?? '0', 'Minimum stock level', { allowZero: true });
 
   return withTransaction(async (tx) => {
+    await tx.execute('SELECT pg_advisory_xact_lock(90421004)');
+
     const before = await tx.queryOne<Record<string, unknown>>('SELECT * FROM medicines WHERE id = $1 FOR UPDATE', [
       medicineId,
     ]);
     if (!before) throw new Error('Medicine not found');
     const ts = nowIso();
-    const barcode = (input.barcode ?? String(before.barcode || '')).trim();
+    const medCode = sanitizeSingleLineMedicineText(
+      input.medicineCode ?? String(before.medicine_code || ''),
+      'Medicine code',
+      64
+    );
+    const barcode = sanitizeSingleLineMedicineText(
+      input.barcode ?? String(before.barcode || ''),
+      'Barcode',
+      64
+    );
+    if (medCode) {
+      const dupCode = await tx.queryOne<{ id: string }>(
+        "SELECT id FROM medicines WHERE LOWER(medicine_code) = LOWER($1) AND medicine_code != '' AND id != $2",
+        [medCode, medicineId]
+      );
+      if (dupCode) throw new Error(`Medicine code '${medCode}' is already assigned to another medicine`);
+    }
     if (barcode) {
       const dupBarcode = await tx.queryOne<{ id: string }>(
         "SELECT id FROM medicines WHERE LOWER(barcode) = LOWER($1) AND barcode != '' AND id != $2",
@@ -271,16 +333,16 @@ export async function updateMedicine(
         notes = $15, updated_at = $16
        WHERE id = $17`,
       [
-        (input.medicineCode ?? String(before.medicine_code || '')).trim(),
+        medCode,
         barcode,
-        input.brandName.trim(),
-        input.genericName.trim(),
+        brandName,
+        genericName,
         (input.alternativeNames || '').trim(),
-        (input.strength || '').trim(),
-        (input.dosageForm || '').trim(),
+        strength,
+        dosageForm,
         input.categoryId || null,
         input.manufacturerId || null,
-        (input.storageInfo || '').trim(),
+        storageInfo,
         (input.description || '').trim(),
         minStock.toFixed(6),
         Boolean(input.rxRequired),

@@ -25,7 +25,7 @@ interface ReportPayload {
     category_name: string;
     total_qty_base: number;
     total_revenue: number;
-    total_cogs: number;
+    total_cogs?: number;
   }>;
   collectionsByMethod: Array<{
     method: string;
@@ -38,13 +38,17 @@ interface ReportPayload {
     strength: string;
     base_unit_name: string;
     sellable_qty: number;
-    cost_valuation: number;
+    cost_valuation?: number;
     retail_valuation: number;
     sold_in_period: number;
   }>;
 }
 
-export const ReportsPage: React.FC = () => {
+interface Props {
+  canViewProfit?: boolean;
+}
+
+export const ReportsPage: React.FC<Props> = ({ canViewProfit = false }) => {
   const today = new Date().toISOString().slice(0, 10);
   const [fromDate, setFromDate] = useState(`${today.slice(0, 8)}01`);
   const [toDate, setToDate] = useState(today);
@@ -64,13 +68,19 @@ export const ReportsPage: React.FC = () => {
     load().catch((e) => setError(e.message));
   }, []);
 
+  const showProfit = Boolean(canViewProfit && report?.profitSummary.cogs !== 'RESTRICTED');
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Pharmacy Financial, Profit & Inventory Reports</h1>
+          <h1 className="text-xl font-bold text-slate-900">
+            {canViewProfit ? 'Pharmacy Financial, Profit & Inventory Reports' : 'Pharmacy Sales & Inventory Reports'}
+          </h1>
           <p className="text-xs text-slate-500">
-            Historical profit uses actual batch COGS snapshots at time of sale (never current cost).
+            {canViewProfit
+              ? 'Historical profit uses actual batch COGS snapshots at time of sale (never current cost).'
+              : 'Sales revenue, payment collections, expenses, and retail inventory valuation.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -110,7 +120,7 @@ export const ReportsPage: React.FC = () => {
 
       <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg w-fit">
         {[
-          { id: 'profit', label: 'Profit & Historical COGS' },
+          { id: 'profit', label: canViewProfit ? 'Profit & Historical COGS' : 'Sales & Expense Summary' },
           { id: 'sales', label: 'Sales by Medicine' },
           { id: 'collections', label: 'Collections by Method' },
           { id: 'inventory', label: 'Inventory Valuation & Movement' },
@@ -131,7 +141,7 @@ export const ReportsPage: React.FC = () => {
       {report && tab === 'profit' && (
         <div className="bg-white border border-slate-200 rounded-lg p-5 max-w-xl">
           <h2 className="text-sm font-bold text-slate-900 mb-3">
-            Gross Profit Statement ({report.filters.fromDate} to {report.filters.toDate})
+            {showProfit ? 'Gross Profit Statement' : 'Sales & Expense Summary'} ({report.filters.fromDate} to {report.filters.toDate})
           </h2>
           <div className="space-y-2 text-xs font-mono-num">
             <div className="flex justify-between">
@@ -176,7 +186,11 @@ export const ReportsPage: React.FC = () => {
             </div>
             <div className="flex justify-between text-red-700">
               <span className="font-sans">- Operating Expenses (Posted)</span>
-              <span>-{formatBDT(report.profitSummary.totalExpenses)}</span>
+              <span>
+                {report.profitSummary.totalExpenses === 'RESTRICTED'
+                  ? 'RESTRICTED'
+                  : `-${formatBDT(report.profitSummary.totalExpenses)}`}
+              </span>
             </div>
             <div className="flex justify-between pt-2 border-t border-slate-300 text-sm font-bold text-emerald-700">
               <span className="font-sans">Net Profit</span>
@@ -199,7 +213,7 @@ export const ReportsPage: React.FC = () => {
                 <th className="text-left px-4 py-2.5">Category</th>
                 <th className="text-right px-4 py-2.5">Qty Sold (Base)</th>
                 <th className="text-right px-4 py-2.5">Revenue</th>
-                <th className="text-right px-4 py-2.5">Batch COGS</th>
+                {showProfit && <th className="text-right px-4 py-2.5">Batch COGS</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -211,7 +225,11 @@ export const ReportsPage: React.FC = () => {
                     {formatQty(r.total_qty_base)} {r.base_unit_name}
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono-num font-semibold">{formatBDT(r.total_revenue)}</td>
-                  <td className="px-4 py-2.5 text-right font-mono-num">{formatBDT(r.total_cogs)}</td>
+                  {showProfit && (
+                    <td className="px-4 py-2.5 text-right font-mono-num">
+                      {r.total_cogs !== undefined ? formatBDT(r.total_cogs) : 'Restricted'}
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -251,7 +269,7 @@ export const ReportsPage: React.FC = () => {
               <tr>
                 <th className="text-left px-4 py-2.5">Medicine</th>
                 <th className="text-right px-4 py-2.5">Sellable Stock</th>
-                <th className="text-right px-4 py-2.5">Cost Valuation</th>
+                {showProfit && <th className="text-right px-4 py-2.5">Cost Valuation</th>}
                 <th className="text-right px-4 py-2.5">Retail Valuation</th>
                 <th className="text-right px-4 py-2.5">Sold in Period</th>
                 <th className="text-left px-4 py-2.5">Velocity</th>
@@ -264,7 +282,11 @@ export const ReportsPage: React.FC = () => {
                   <td className="px-4 py-2.5 text-right font-mono-num">
                     {formatQty(iv.sellable_qty)} {iv.base_unit_name}
                   </td>
-                  <td className="px-4 py-2.5 text-right font-mono-num">{formatBDT(iv.cost_valuation)}</td>
+                  {showProfit && (
+                    <td className="px-4 py-2.5 text-right font-mono-num">
+                      {iv.cost_valuation !== undefined ? formatBDT(iv.cost_valuation) : 'Restricted'}
+                    </td>
+                  )}
                   <td className="px-4 py-2.5 text-right font-mono-num">{formatBDT(iv.retail_valuation)}</td>
                   <td className="px-4 py-2.5 text-right font-mono-num">{formatQty(iv.sold_in_period)}</td>
                   <td className="px-4 py-2.5">

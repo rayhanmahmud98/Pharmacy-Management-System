@@ -369,3 +369,32 @@ export function requirePermission(permissionCode: string) {
     }
   };
 }
+
+export function requireAnyPermission(permissionCodes: string[]) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.authUser) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      if (req.authUser.mustChangePassword) {
+        res.status(403).json({
+          error: 'Password update required before accessing pharmacy operations',
+          code: 'PASSWORD_CHANGE_REQUIRED',
+        });
+        return;
+      }
+      const perms = await getUserEffectivePermissions(req.authUser.id);
+      req.authUser.permissions = perms;
+      if (!permissionCodes.some((code) => Boolean(perms[code]))) {
+        res.status(403).json({
+          error: `Permission denied: requires one of '${permissionCodes.join("', '")}'`,
+        });
+        return;
+      }
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}

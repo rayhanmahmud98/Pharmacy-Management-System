@@ -24,6 +24,7 @@ import {
   hashPassword,
   loadAuthUserById,
   recordFailedLoginAttempt,
+  requireAnyPermission,
   requireAuth,
   requireAuthenticatedSession,
   requireCsrfProtection,
@@ -506,7 +507,48 @@ export function buildApiRouter() {
     '/dashboard',
     requireAuth,
     handle(async (req, res) => {
-      res.json(await getDashboardStats(getCounterFromReq(req)));
+      const perms = await getUserEffectivePermissions(req.authUser!.id);
+      req.authUser!.permissions = perms;
+      const stats = await getDashboardStats(getCounterFromReq(req));
+      const canCash = Boolean(perms['cash.open'] || perms['cash.close'] || perms['cash.force_close']);
+      const canExpenses = Boolean(perms['expenses.manage'] || perms['expenses.reverse'] || perms['reports.view']);
+      const canSales = Boolean(perms['pos.sell'] || perms['sales.view'] || perms['reports.view']);
+      const canProfit = Boolean(perms['reports.profit']);
+      const canParties = Boolean(perms['parties.view'] || perms['reports.view'] || perms['payments.record']);
+      const kpis: Record<string, unknown> = { ...stats.kpis };
+      if (!canProfit) {
+        kpis.todayGrossProfit = null;
+      }
+      if (!canCash) {
+        kpis.activeDrawerExpectedCash = null;
+        kpis.activeCashSessionNumber = null;
+        kpis.activeCounterCode = null;
+        kpis.openDrawerCount = 0;
+        kpis.totalOpenDrawerExpectedCash = null;
+        kpis.openDrawers = [];
+      }
+      if (!canExpenses) {
+        kpis.todayExpenses = null;
+      }
+      if (!canParties) {
+        kpis.customerDueTotal = null;
+        kpis.supplierDueTotal = null;
+      }
+      if (!canSales) {
+        kpis.todaySaleCount = 0;
+        kpis.todayNetSales = null;
+      }
+      res.json({
+        ...stats,
+        kpis,
+        access: {
+          cash: canCash,
+          expenses: canExpenses,
+          sales: canSales,
+          profit: canProfit,
+          parties: canParties,
+        },
+      });
     })
   );
 
@@ -518,11 +560,12 @@ export function buildApiRouter() {
     handle(async (req, res) => {
       const search = String(req.query.search || '');
       const includeInactive = req.query.includeInactive === '1';
+      const includeCosts = Boolean(req.authUser!.permissions['reports.profit']);
       const db = await getDb();
       const [categories, manufacturers, medicines] = await Promise.all([
         db.query('SELECT * FROM categories ORDER BY name ASC'),
         db.query('SELECT * FROM manufacturers ORDER BY name ASC'),
-        listMedicines(search, includeInactive),
+        listMedicines(search, includeInactive, { includeCosts }),
       ]);
       res.json({
         medicines,
@@ -678,6 +721,7 @@ export function buildApiRouter() {
     handle(async (req, res) => {
       const db = await getDb();
       const today = todayDate();
+      const canProfit = Boolean(req.authUser!.permissions['reports.profit']);
       const search = String(req.query.search || '').trim().toLowerCase();
       const settings = await db.queryOne<{ expiry_warning_days: number }>(
         'SELECT expiry_warning_days FROM pharmacy_settings WHERE id = 1'
@@ -689,9 +733,19 @@ export function buildApiRouter() {
       const likeVal = `%${search}%`;
       const searchParams = search ? [likeVal, likeVal, likeVal, likeVal, likeVal] : [];
 
+      const batchCols = canProfit
+        ? 'b.*'
+        : `b.id, b.medicine_id, b.batch_number, b.expiry_date, b.supplier_id, b.purchase_id, b.received_date,
+           b.selling_price_per_base, b.initial_qty_base, b.current_qty_base, b.base_unit_name, b.status,
+           b.notes, b.created_at, b.updated_at`;
+      const movementCols = canProfit
+        ? 'sm.*'
+        : `sm.id, sm.medicine_id, sm.batch_id, sm.qty_change_base, sm.movement_type,
+           sm.reference_type, sm.reference_id, sm.reference_line_id, sm.reason, sm.created_by, sm.created_at`;
+
       const [batches, movements, adjustments, reconciliation] = await Promise.all([
         db.query(
-          `SELECT b.*, m.brand_name, m.generic_name, m.strength, m.medicine_code, m.barcode, m.storage_info, s.name as supplier_name
+          `SELECT ${batchCols}, m.brand_name, m.generic_name, m.strength, m.medicine_code, m.barcode, m.storage_info, s.name as supplier_name
            FROM batches b
            JOIN medicines m ON m.id = b.medicine_id
            LEFT JOIN suppliers s ON s.id = b.supplier_id
@@ -700,7 +754,7 @@ export function buildApiRouter() {
           searchParams
         ),
         db.query(
-          `SELECT sm.*, m.brand_name, b.batch_number, u.username
+          `SELECT ${movementCols}, m.brand_name, b.batch_number, u.username
            FROM stock_movements sm
            JOIN medicines m ON m.id = sm.medicine_id
            JOIN batches b ON b.id = sm.batch_id
@@ -895,6 +949,7 @@ export function buildApiRouter() {
     requirePermission('sales.view'),
     handle(async (req, res) => {
       const db = await getDb();
+      const canProfit = Boolean(req.authUser!.permissions['reports.profit']);
       const search = String(req.query.search || '').trim().toLowerCase();
       const limit = Math.min(250, Math.max(1, Number(req.query.limit || 120)));
       const offset = Math.max(0, Number(req.query.offset || 0));
@@ -906,9 +961,31 @@ export function buildApiRouter() {
       const limitIdx = params.length + 1;
       const offsetIdx = params.length + 2;
 
+      const saleCols = canProfit
+        ? 's.*'
+        : `s.id, s.invoice_number, s.customer_id, s.sale_date, s.status, s.gross_subtotal, s.line_discount_total,
+           s.invoice_discount, s.net_total, s.paid_amount, s.due_amount, s.advance_applied, s.notes,
+           s.created_by, s.reversed_by, s.reversed_at, s.reversal_reason, s.created_at`;
+      const returnCols = canProfit
+        ? 'sr.*'
+        : `sr.id, sr.return_number, sr.sale_id, sr.customer_id, sr.return_date, sr.total_refund_value,
+           sr.settlement_type, sr.refund_amount, sr.credit_amount, sr.due_settled, sr.advance_created,
+           sr.reason, sr.created_by, sr.created_at`;
+      const saleLineCols = canProfit
+        ? 'sl.*'
+        : `sl.id, sl.sale_id, sl.medicine_id, sl.unit_id, sl.unit_name_snapshot, sl.conversion_ratio_snapshot,
+           sl.qty_input, sl.qty_base, sl.unit_price, sl.gross_total, sl.line_discount, sl.line_total, sl.effective_line_total`;
+      const returnLineCols = canProfit
+        ? 'srl.*'
+        : `srl.id, srl.sales_return_id, srl.sale_line_id, srl.medicine_id, srl.batch_id, srl.qty_base,
+           srl.disposition, srl.refund_line_total`;
+      const allocCols = canProfit
+        ? 'sba.*'
+        : 'sba.id, sba.sale_line_id, sba.batch_id, sba.qty_base, sba.is_manual_override, sba.override_reason';
+
       const [sales, returns] = await Promise.all([
         db.query<Record<string, unknown>>(
-          `SELECT s.*, COALESCE(c.name, 'Walk-in Customer') as customer_name, c.phone as customer_phone, u.full_name as cashier_name
+          `SELECT ${saleCols}, COALESCE(c.name, 'Walk-in Customer') as customer_name, c.phone as customer_phone, u.full_name as cashier_name
            FROM sales s
            LEFT JOIN customers c ON c.id = s.customer_id
            JOIN users u ON u.id = s.created_by
@@ -917,7 +994,7 @@ export function buildApiRouter() {
           [...params, limit, offset]
         ),
         db.query<Record<string, unknown>>(
-          `SELECT sr.*, s.invoice_number, COALESCE(c.name, 'Walk-in Customer') as customer_name, u.full_name as created_by_name
+          `SELECT ${returnCols}, s.invoice_number, COALESCE(c.name, 'Walk-in Customer') as customer_name, u.full_name as created_by_name
            FROM sales_returns sr
            JOIN sales s ON s.id = sr.sale_id
            LEFT JOIN customers c ON c.id = sr.customer_id
@@ -932,7 +1009,7 @@ export function buildApiRouter() {
       const [allSaleLines, allPayments, allReturnLines] = await Promise.all([
         saleIds.length > 0
           ? db.query<Record<string, unknown>>(
-              `SELECT sl.*, m.brand_name, m.generic_name, m.medicine_code, m.barcode, m.strength, m.base_unit_name
+              `SELECT ${saleLineCols}, m.brand_name, m.generic_name, m.medicine_code, m.barcode, m.strength, m.base_unit_name
                FROM sale_lines sl
                JOIN medicines m ON m.id = sl.medicine_id
                WHERE sl.sale_id = ANY($1::text[])
@@ -951,7 +1028,7 @@ export function buildApiRouter() {
           : Promise.resolve([]),
         returnIds.length > 0
           ? db.query<Record<string, unknown>>(
-              `SELECT srl.*, m.brand_name, b.batch_number
+              `SELECT ${returnLineCols}, m.brand_name, b.batch_number
                FROM sales_return_lines srl
                JOIN medicines m ON m.id = srl.medicine_id
                JOIN batches b ON b.id = srl.batch_id
@@ -972,7 +1049,7 @@ export function buildApiRouter() {
           : Promise.resolve([]),
         saleLineIds.length > 0
           ? db.query<Record<string, unknown>>(
-              `SELECT sba.*, b.batch_number, b.expiry_date
+              `SELECT ${allocCols}, b.batch_number, b.expiry_date
                FROM sale_batch_allocations sba
                JOIN batches b ON b.id = sba.batch_id
                WHERE sba.sale_line_id = ANY($1::text[])
@@ -1046,9 +1123,13 @@ export function buildApiRouter() {
     requireAuth,
     requirePermission('pos.sell'),
     handle(async (req, res) => {
-      await withIdempotency(req, res, 'POST:/sales', 201, (tx) =>
-        completeSale(req.authUser!, { ...req.body, counterCode: getCounterFromReq(req) }, tx)
-      );
+      const canProfit = Boolean(req.authUser!.permissions['reports.profit']);
+      await withIdempotency(req, res, 'POST:/sales', 201, async (tx) => {
+        const result = await completeSale(req.authUser!, { ...req.body, counterCode: getCounterFromReq(req) }, tx);
+        if (canProfit) return result;
+        const { totalCogs: _omitCogs, ...safeResult } = result;
+        return safeResult;
+      });
     })
   );
 
@@ -1073,9 +1154,13 @@ export function buildApiRouter() {
     requireAuth,
     requirePermission('sales.return'),
     handle(async (req, res) => {
-      await withIdempotency(req, res, 'POST:/sales-returns', 201, (tx) =>
-        createSalesReturn(req.authUser!, { ...req.body, counterCode: getCounterFromReq(req) }, tx)
-      );
+      const canProfit = Boolean(req.authUser!.permissions['reports.profit']);
+      await withIdempotency(req, res, 'POST:/sales-returns', 201, async (tx) => {
+        const result = await createSalesReturn(req.authUser!, { ...req.body, counterCode: getCounterFromReq(req) }, tx);
+        if (canProfit) return result;
+        const { totalCogsReversed: _omitCogsRev, ...safeResult } = result;
+        return safeResult;
+      });
     })
   );
 
@@ -1274,43 +1359,68 @@ export function buildApiRouter() {
   router.get(
     '/finance',
     requireAuth,
+    requireAnyPermission(['cash.open', 'cash.close', 'cash.force_close', 'expenses.manage', 'expenses.reverse']),
     handle(async (req, res) => {
       const db = await getDb();
+      const perms = req.authUser!.permissions;
+      const canCash = Boolean(perms['cash.open'] || perms['cash.close'] || perms['cash.force_close']);
+      const canExpenses = Boolean(perms['expenses.manage'] || perms['expenses.reverse']);
       const requestedCounter = getCounterFromReq(req);
-      const currentCounter = normalizeCounterCode(requestedCounter || 'COUNTER-1');
+      const currentCounter = canCash ? normalizeCounterCode(requestedCounter || 'COUNTER-1') : null;
       const requestedSessionId = req.query.sessionId ? String(req.query.sessionId) : null;
 
-      let activeId: string | null = null;
-      if (requestedSessionId) {
-        const sRow = await db.queryOne<{ id: string }>(
-          "SELECT id FROM cash_sessions WHERE id = $1 AND status = 'OPEN'",
-          [requestedSessionId]
-        );
-        activeId = sRow?.id ?? null;
-      } else {
-        activeId = await getActiveCashSessionId(db, currentCounter);
+      let activeSummary = null;
+      let openSessions: Awaited<ReturnType<typeof getOpenCashSessionsSummary>> = [];
+      let sessions: Array<Record<string, unknown>> = [];
+
+      if (canCash && currentCounter) {
+        let activeId: string | null = null;
+        if (requestedSessionId) {
+          const sRow = await db.queryOne<{ id: string }>(
+            "SELECT id FROM cash_sessions WHERE id = $1 AND status = 'OPEN'",
+            [requestedSessionId]
+          );
+          activeId = sRow?.id ?? null;
+        } else {
+          activeId = await getActiveCashSessionId(db, currentCounter);
+        }
+        [activeSummary, openSessions, sessions] = await Promise.all([
+          activeId ? getCashSessionSummary(activeId, db) : Promise.resolve(null),
+          getOpenCashSessionsSummary(db),
+          db.query<Record<string, unknown>>(
+            `SELECT cs.*, u1.full_name as opened_by_name, u2.full_name as closed_by_name
+             FROM cash_sessions cs
+             JOIN users u1 ON u1.id = cs.opened_by
+             LEFT JOIN users u2 ON u2.id = cs.closed_by
+             ORDER BY cs.opened_at DESC LIMIT 30`
+          ),
+        ]);
       }
 
-      const [activeSummary, openSessions, sessions, expenseCategories, expenses] = await Promise.all([
-        activeId ? getCashSessionSummary(activeId, db) : Promise.resolve(null),
-        getOpenCashSessionsSummary(db),
-        db.query(
-          `SELECT cs.*, u1.full_name as opened_by_name, u2.full_name as closed_by_name
-           FROM cash_sessions cs
-           JOIN users u1 ON u1.id = cs.opened_by
-           LEFT JOIN users u2 ON u2.id = cs.closed_by
-           ORDER BY cs.opened_at DESC LIMIT 30`
-        ),
-        db.query('SELECT * FROM expense_categories ORDER BY name ASC'),
-        db.query(
-          `SELECT e.*, ec.name as category_name, u.full_name as created_by_name
-           FROM expenses e
-           JOIN expense_categories ec ON ec.id = e.category_id
-           JOIN users u ON u.id = e.created_by
-           ORDER BY e.created_at DESC LIMIT 100`
-        ),
-      ]);
-      res.json({ currentCounter, activeSummary, openSessions, sessions, expenseCategories, expenses });
+      let expenseCategories: Array<Record<string, unknown>> = [];
+      let expenses: Array<Record<string, unknown>> = [];
+      if (canExpenses) {
+        [expenseCategories, expenses] = await Promise.all([
+          db.query<Record<string, unknown>>('SELECT * FROM expense_categories ORDER BY name ASC'),
+          db.query<Record<string, unknown>>(
+            `SELECT e.*, ec.name as category_name, u.full_name as created_by_name
+             FROM expenses e
+             JOIN expense_categories ec ON ec.id = e.category_id
+             JOIN users u ON u.id = e.created_by
+             ORDER BY e.created_at DESC LIMIT 100`
+          ),
+        ]);
+      }
+
+      res.json({
+        currentCounter,
+        activeSummary,
+        openSessions,
+        sessions,
+        expenseCategories,
+        expenses,
+        access: { cash: canCash, expenses: canExpenses },
+      });
     })
   );
 
@@ -1371,24 +1481,21 @@ export function buildApiRouter() {
     requireAuth,
     requirePermission('reports.view'),
     handle(async (req, res) => {
+      const perms = req.authUser!.permissions;
+      const includeProfit = Boolean(perms['reports.profit']);
+      const includePurchases = Boolean(perms['purchases.view'] || perms['reports.profit']);
+      const includeExpenses = Boolean(perms['expenses.manage'] || perms['expenses.reverse'] || perms['reports.profit']);
       const data = await getComprehensiveReport({
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         categoryId: req.query.categoryId ? String(req.query.categoryId) : undefined,
-        supplierId: req.query.supplierId ? String(req.query.supplierId) : undefined,
+        supplierId: includePurchases && req.query.supplierId ? String(req.query.supplierId) : undefined,
         customerId: req.query.customerId ? String(req.query.customerId) : undefined,
         userId: req.query.userId ? String(req.query.userId) : undefined,
+        includeProfit,
+        includePurchases,
+        includeExpenses,
       });
-      if (!req.authUser!.permissions['reports.profit']) {
-        data.profitSummary = {
-          ...data.profitSummary,
-          cogs: 'RESTRICTED',
-          cogsReversedOnReturns: 'RESTRICTED',
-          netCogs: 'RESTRICTED',
-          grossProfit: 'RESTRICTED',
-          netProfit: 'RESTRICTED',
-        };
-      }
       res.json(data);
     })
   );
@@ -1398,9 +1505,16 @@ export function buildApiRouter() {
     requireAuth,
     requirePermission('reports.view'),
     handle(async (req, res) => {
+      const perms = req.authUser!.permissions;
+      const includeProfit = Boolean(perms['reports.profit']);
+      const includePurchases = Boolean(perms['purchases.view'] || perms['reports.profit']);
+      const includeExpenses = Boolean(perms['expenses.manage'] || perms['expenses.reverse'] || perms['reports.profit']);
       const buf = await exportReportToExcelBuffer({
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        includeProfit,
+        includePurchases,
+        includeExpenses,
       });
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       res.setHeader('Content-Disposition', `attachment; filename="medinest-report-${todayDate()}.xlsx"`);

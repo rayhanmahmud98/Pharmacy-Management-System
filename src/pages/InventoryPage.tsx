@@ -14,7 +14,7 @@ interface InventoryPayload {
     qty_change_base: string;
     movement_type: string;
     reference_type: string;
-    cost_per_base_snapshot: string;
+    cost_per_base_snapshot?: string;
     reason: string;
     username: string;
     created_at: string;
@@ -51,6 +51,7 @@ interface Props {
 }
 
 export const InventoryPage: React.FC<Props> = ({ user }) => {
+  const canViewProfit = Boolean(user.permissions['reports.profit']);
   const [data, setData] = useState<InventoryPayload | null>(null);
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<'batches' | 'movements' | 'adjustments'>('batches');
@@ -248,7 +249,7 @@ export const InventoryPage: React.FC<Props> = ({ user }) => {
               <tr>
                 <th className="text-left px-4 py-2.5 font-medium">Medicine</th>
                 <th className="text-left px-4 py-2.5 font-medium">Batch / Expiry</th>
-                <th className="text-right px-4 py-2.5 font-medium">Cost / Base</th>
+                {canViewProfit && <th className="text-right px-4 py-2.5 font-medium">Cost / Base</th>}
                 <th className="text-right px-4 py-2.5 font-medium">Sell / Base</th>
                 <th className="text-right px-4 py-2.5 font-medium">Current Stock</th>
                 <th className="text-left px-4 py-2.5 font-medium">Status</th>
@@ -279,7 +280,11 @@ export const InventoryPage: React.FC<Props> = ({ user }) => {
                         Exp: {b.expiry_date}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono-num">{formatBDT(b.purchase_cost_per_base)}</td>
+                    {canViewProfit && (
+                      <td className="px-4 py-2.5 text-right font-mono-num">
+                        {b.purchase_cost_per_base !== undefined ? formatBDT(b.purchase_cost_per_base) : 'Restricted'}
+                      </td>
+                    )}
                     <td className="px-4 py-2.5 text-right font-mono-num">{formatBDT(b.selling_price_per_base)}</td>
                     <td className="px-4 py-2.5 text-right font-mono-num font-bold text-slate-900">
                       {formatQty(b.current_qty_base)} {b.base_unit_name}
@@ -350,7 +355,7 @@ export const InventoryPage: React.FC<Props> = ({ user }) => {
               })}
               {filteredBatches.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                  <td colSpan={canViewProfit ? 7 : 6} className="px-4 py-6 text-center text-slate-500">
                     No matching inventory batches found.
                   </td>
                 </tr>
@@ -369,7 +374,7 @@ export const InventoryPage: React.FC<Props> = ({ user }) => {
                 <th className="text-left px-4 py-2.5 font-medium">Medicine / Batch</th>
                 <th className="text-left px-4 py-2.5 font-medium">Movement Type</th>
                 <th className="text-right px-4 py-2.5 font-medium">Qty Change</th>
-                <th className="text-right px-4 py-2.5 font-medium">Cost Snapshot</th>
+                {canViewProfit && <th className="text-right px-4 py-2.5 font-medium">Cost Snapshot</th>}
                 <th className="text-left px-4 py-2.5 font-medium">Reason / User</th>
               </tr>
             </thead>
@@ -387,7 +392,11 @@ export const InventoryPage: React.FC<Props> = ({ user }) => {
                     <td className={`px-4 py-2 text-right font-mono-num font-semibold ${pos ? 'text-emerald-700' : 'text-red-700'}`}>
                       {pos ? `+${formatQty(m.qty_change_base)}` : formatQty(m.qty_change_base)}
                     </td>
-                    <td className="px-4 py-2 text-right font-mono-num">{formatBDT(m.cost_per_base_snapshot)}</td>
+                    {canViewProfit && (
+                      <td className="px-4 py-2 text-right font-mono-num">
+                        {m.cost_per_base_snapshot !== undefined ? formatBDT(m.cost_per_base_snapshot) : 'Restricted'}
+                      </td>
+                    )}
                     <td className="px-4 py-2 text-slate-600">
                       {m.reason} <span className="text-slate-400">({m.username})</span>
                     </td>

@@ -749,7 +749,7 @@ export async function createSalesReturn(
         } else if (rl.disposition === 'QUARANTINE') {
           let qBatchNum = `${origBatch.batch_number}-QRN`;
           const existingQ = await tx.queryOne<{ id: string; current_qty_base: string; status: string }>(
-            'SELECT id, current_qty_base, status FROM batches WHERE medicine_id = $1 AND batch_number = $2 AND expiry_date = $3 FOR UPDATE',
+            'SELECT id, current_qty_base, status FROM batches WHERE medicine_id = $1 AND LOWER(batch_number) = LOWER($2) AND expiry_date = $3 FOR UPDATE',
             [rl.medicineId, qBatchNum, origBatch.expiry_date]
           );
           let targetBatchId: string;
