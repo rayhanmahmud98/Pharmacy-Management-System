@@ -53,6 +53,16 @@ export function newIdempotencyKey(): string {
   return `idemp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export class ApiHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+  }
+}
+
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
@@ -73,7 +83,7 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     } catch {
       // ignore non-json error
     }
-    throw new Error(errMsg);
+    throw new ApiHttpError(errMsg, res.status);
   }
   return (await res.json()) as T;
 }

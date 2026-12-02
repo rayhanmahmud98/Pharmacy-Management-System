@@ -1706,10 +1706,24 @@ export async function executeExcelImport(
 let _autoBackupTimer: NodeJS.Timeout | null = null;
 let _autoBackupStartupTimer: NodeJS.Timeout | null = null;
 let _autoBackupRunPromise: Promise<{
-  status: 'CREATED' | 'ALREADY_EXISTS' | 'DISABLED' | 'BEFORE_SCHEDULE' | 'BUSY';
+  status: 'CREATED' | 'ALREADY_EXISTS' | 'DISABLED' | 'BEFORE_SCHEDULE' | 'BUSY' | 'DB_UNAVAILABLE';
   backupId?: string;
   filename?: string;
 }> | null = null;
+
+function isTransientPgUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const transientCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', '57P03', '57P01', '08006', '08001']);
+  const e = err as { code?: unknown; message?: unknown; errors?: unknown[] };
+  if (typeof e.code === 'string' && transientCodes.has(e.code)) return true;
+  if (Array.isArray(e.errors)) {
+    for (const inner of e.errors) {
+      if (isTransientPgUnavailableError(inner)) return true;
+    }
+  }
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|Database restore in progress|starting up/i.test(msg);
+}
 
 export function isAutoBackupEnabled(): boolean {
   return process.env.AUTO_BACKUP_ENABLED !== 'false';
@@ -1725,7 +1739,7 @@ export async function ensureDailyAutoBackup(options?: {
   forceRun?: boolean;
   now?: Date;
 }): Promise<{
-  status: 'CREATED' | 'ALREADY_EXISTS' | 'DISABLED' | 'BEFORE_SCHEDULE' | 'BUSY';
+  status: 'CREATED' | 'ALREADY_EXISTS' | 'DISABLED' | 'BEFORE_SCHEDULE' | 'BUSY' | 'DB_UNAVAILABLE';
   backupId?: string;
   filename?: string;
 }> {
@@ -1734,7 +1748,7 @@ export async function ensureDailyAutoBackup(options?: {
   }
 
   const run = async (): Promise<{
-    status: 'CREATED' | 'ALREADY_EXISTS' | 'DISABLED' | 'BEFORE_SCHEDULE' | 'BUSY';
+    status: 'CREATED' | 'ALREADY_EXISTS' | 'DISABLED' | 'BEFORE_SCHEDULE' | 'BUSY' | 'DB_UNAVAILABLE';
     backupId?: string;
     filename?: string;
   }> => {
@@ -1750,18 +1764,27 @@ export async function ensureDailyAutoBackup(options?: {
     const localDayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
     const localDayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
 
-    const db = await getDb();
-    const existing = await db.queryOne<{ id: string; filename: string }>(
-      `SELECT id, filename
-       FROM backup_records
-       WHERE backup_type = 'AUTO_DAILY'
-         AND status = 'VERIFIED'
-         AND created_at >= $1
-         AND created_at < $2
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [localDayStart.toISOString(), localDayEnd.toISOString()]
-    );
+    let db: Awaited<ReturnType<typeof getDb>>;
+    let existing: { id: string; filename: string } | undefined;
+    try {
+      db = await getDb();
+      existing = await db.queryOne<{ id: string; filename: string }>(
+        `SELECT id, filename
+         FROM backup_records
+         WHERE backup_type = 'AUTO_DAILY'
+           AND status = 'VERIFIED'
+           AND created_at >= $1
+           AND created_at < $2
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [localDayStart.toISOString(), localDayEnd.toISOString()]
+      );
+    } catch (err) {
+      if (isTransientPgUnavailableError(err)) {
+        return { status: 'DB_UNAVAILABLE' };
+      }
+      throw err;
+    }
 
     if (existing) {
       return { status: 'ALREADY_EXISTS', backupId: existing.id, filename: existing.filename };
@@ -1771,8 +1794,15 @@ export async function ensureDailyAutoBackup(options?: {
       return { status: 'BEFORE_SCHEDULE' };
     }
 
-    const created = await createVerifiedBackup(null, 'AUTO_DAILY');
-    return { status: 'CREATED', backupId: created.id, filename: created.filename };
+    try {
+      const created = await createVerifiedBackup(null, 'AUTO_DAILY');
+      return { status: 'CREATED', backupId: created.id, filename: created.filename };
+    } catch (err) {
+      if (isTransientPgUnavailableError(err)) {
+        return { status: 'DB_UNAVAILABLE' };
+      }
+      throw err;
+    }
   };
 
   _autoBackupRunPromise = run().finally(() => {
@@ -1794,6 +1824,8 @@ export function startDailyBackupScheduler(): NodeJS.Timeout | null {
       .then((res) => {
         if (res.status === 'CREATED') {
           console.log(`Automated daily PostgreSQL backup verified: ${res.filename}`);
+        } else if (res.status === 'DB_UNAVAILABLE') {
+          console.warn('Automated daily PostgreSQL backup deferred: database not accepting connections yet.');
         }
       })
       .catch((err) => {

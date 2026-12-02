@@ -16,7 +16,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { apiFetch, setDisplayCurrencySymbol } from './lib/api';
+import { ApiHttpError, apiFetch, setDisplayCurrencySymbol } from './lib/api';
 import type { AuthUser, PharmacySettings } from './types';
 import { LoginPage } from './pages/LoginPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -53,22 +53,84 @@ export default function App() {
   const [forcePw, setForcePw] = useState({ newPassword: '', confirmPassword: '' });
   const [forcePwErr, setForcePwErr] = useState('');
 
-  async function refreshBootstrap() {
+  const [bootError, setBootError] = useState<string>('');
+  const [bootRetrying, setBootRetrying] = useState<boolean>(false);
+
+  async function refreshBootstrap(): Promise<void> {
     const res = await apiFetch<BootstrapState>('/api/auth/me');
     if (res?.settings?.currency_symbol) {
       setDisplayCurrencySymbol(res.settings.currency_symbol);
     }
+    setBootError('');
+    setBootRetrying(false);
     setBoot(res);
   }
 
   useEffect(() => {
-    refreshBootstrap();
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+    const maxAutoRetries = 45;
+
+    const load = async () => {
+      try {
+        await refreshBootstrap();
+      } catch (err) {
+        if (cancelled) return;
+        const isTransientStartup =
+          (err instanceof ApiHttpError && (err.status === 503 || err.status === 502 || err.status === 504)) ||
+          err instanceof TypeError;
+
+        if (isTransientStartup && attempts < maxAutoRetries) {
+          attempts += 1;
+          setBootRetrying(true);
+          setBootError(err instanceof Error ? err.message : 'Database is starting up...');
+          timer = setTimeout(() => {
+            void load();
+          }, 2000);
+          return;
+        }
+        setBootRetrying(false);
+        setBootError(err instanceof Error ? err.message : 'Unable to connect to MediNest server.');
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   if (!boot) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
-        Initializing MediNest pharmacy database...
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white border border-slate-200 rounded-lg p-6 text-center space-y-3 shadow-sm">
+          <div className="text-sm font-semibold text-slate-800">
+            Initializing MediNest pharmacy database...
+          </div>
+          {bootError && (
+            <p className="text-xs text-slate-500">
+              {bootRetrying ? `${bootError} Retrying automatically...` : bootError}
+            </p>
+          )}
+          {!bootRetrying && bootError && (
+            <button
+              type="button"
+              onClick={() => {
+                setBootError('');
+                setBootRetrying(true);
+                void refreshBootstrap().catch((err) => {
+                  setBootRetrying(false);
+                  setBootError(err instanceof Error ? err.message : 'Unable to connect to MediNest server.');
+                });
+              }}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md"
+            >
+              Retry Connection
+            </button>
+          )}
+        </div>
       </div>
     );
   }

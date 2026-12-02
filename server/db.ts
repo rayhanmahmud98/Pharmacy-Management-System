@@ -89,6 +89,67 @@ export function getPgConnectionDetails(): PgConnectionDetails {
   };
 }
 
+export function isLocalPgHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === '' ||
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+const TRANSIENT_DB_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ECONNRESET',
+  '57P01',
+  '57P02',
+  '57P03',
+  '08000',
+  '08001',
+  '08003',
+  '08006',
+]);
+
+export function extractErrorCode(err: unknown, depth = 0): string | undefined {
+  if (!err || typeof err !== 'object' || depth > 3) return undefined;
+  const anyErr = err as { code?: unknown; errors?: unknown[]; cause?: unknown };
+  if (typeof anyErr.code === 'string' && anyErr.code.trim()) {
+    return anyErr.code.trim();
+  }
+  if (Array.isArray(anyErr.errors)) {
+    for (const inner of anyErr.errors) {
+      const code = extractErrorCode(inner, depth + 1);
+      if (code) return code;
+    }
+  }
+  if (anyErr.cause) {
+    return extractErrorCode(anyErr.cause, depth + 1);
+  }
+  return undefined;
+}
+
+export function isTransientDbConnectionError(err: unknown): boolean {
+  const code = extractErrorCode(err);
+  if (code && TRANSIENT_DB_ERROR_CODES.has(code)) {
+    return true;
+  }
+  if (err && typeof err === 'object') {
+    const msg = (err as { message?: unknown }).message;
+    if (
+      typeof msg === 'string' &&
+      /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|Database restore in progress|starting up/i.test(msg)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 let _pool: pg.Pool | null = null;
 let _initPromise: Promise<void> | null = null;
 let _maintenanceRestoreInProgress = false;
@@ -185,15 +246,7 @@ export async function ensureDbReady(allowDuringMaintenance = false): Promise<voi
             // ignore rollback failure
           }
         }
-        const pgCode = (err as { code?: string })?.code;
-        const isTransient =
-          pgCode === 'ECONNREFUSED' ||
-          pgCode === 'ENOTFOUND' ||
-          pgCode === 'ETIMEDOUT' ||
-          pgCode === '57P03' || // cannot_connect_now (starting up)
-          pgCode === '57P01' || // admin_shutdown
-          pgCode === '08006' ||
-          pgCode === '08001';
+        const isTransient = isTransientDbConnectionError(err);
         if (!isTransient || attempt === maxAttempts) {
           _initPromise = null;
           throw err;
@@ -471,11 +524,14 @@ export async function withMaintenanceTransaction<T>(fn: (tx: DbExecutor) => Prom
 
 export function sanitizeHttpError(err: unknown): { status: number; message: string } {
   const anyErr = err as { code?: string; constraint?: string; message?: string; statusCode?: number };
-  if (anyErr?.code) {
-    switch (anyErr.code) {
+  const resolvedCode = extractErrorCode(err);
+  if (resolvedCode) {
+    switch (resolvedCode) {
       case 'ECONNREFUSED':
       case 'ENOTFOUND':
       case 'ETIMEDOUT':
+      case 'EHOSTUNREACH':
+      case 'ECONNRESET':
       case '57P01':
       case '57P02':
       case '57P03':
@@ -521,7 +577,7 @@ export function sanitizeHttpError(err: unknown): { status: number; message: stri
       case '40P01':
         return { status: 409, message: 'Concurrent update conflict detected. Please retry your request.' };
       default:
-        console.error('Unhandled PostgreSQL error:', anyErr.code, anyErr.constraint || '', anyErr.message);
+        console.error('Unhandled PostgreSQL error:', resolvedCode, anyErr.constraint || '', anyErr.message);
         return { status: 500, message: 'Database operation failed. Please contact the administrator.' };
     }
   }

@@ -49,15 +49,23 @@ process.env.PGDATABASE = testDbName;
 const {
   BACKUP_DIR,
   RESTORE_STAGING_DIR,
+  extractErrorCode,
   getDb,
   closeDb,
   checkDbHealth,
   generateDocNumber,
   isDbMaintenanceMode,
+  isLocalPgHost,
+  isTransientDbConnectionError,
   sanitizeHttpError,
   setDbMaintenanceMode,
   withTransaction,
 } = await import('./db.ts');
+const {
+  buildManagedPgBootstrapScript,
+  shouldServeBuiltDist,
+  shouldUseManagedPgBootstrap,
+} = await import('./pgBootstrap.ts');
 const { seedDatabaseIfEmpty } = await import('./seed.ts');
 const {
   resolveSessionMiddleware,
@@ -4618,6 +4626,23 @@ test('H-03 & H-05: Backup concurrency mutex, cross-type retention, PRE_RESTORE p
     );
     assert.ok(preRestoreRow, 'PRE_RESTORE snapshot record must remain registered in backup_records after restore');
     assert.equal(preRestoreRow!.status, 'VERIFIED');
+
+    // 6. Unreachable PostgreSQL port returns DB_UNAVAILABLE cleanly instead of throwing ECONNREFUSED
+    const savedPgPort = process.env.PGPORT;
+    const savedPgRetries = process.env.PG_CONNECT_RETRIES;
+    await closeDb();
+    process.env.PGPORT = '59999';
+    process.env.PG_CONNECT_RETRIES = '1';
+    try {
+      const offlineRes = await ensureDailyAutoBackup({ now: new Date() });
+      assert.deepEqual(offlineRes, { status: 'DB_UNAVAILABLE' });
+    } finally {
+      await closeDb();
+      if (savedPgPort === undefined) delete process.env.PGPORT;
+      else process.env.PGPORT = savedPgPort;
+      if (savedPgRetries === undefined) delete process.env.PG_CONNECT_RETRIES;
+      else process.env.PG_CONNECT_RETRIES = savedPgRetries;
+    }
   } finally {
     if (savedAutoEnabled === undefined) delete process.env.AUTO_BACKUP_ENABLED;
     else process.env.AUTO_BACKUP_ENABLED = savedAutoEnabled;
@@ -4630,4 +4655,81 @@ test('H-03 & H-05: Backup concurrency mutex, cross-type retention, PRE_RESTORE p
     });
   }
 });
+
+test('Cloud Run PG bootstrap detection, script generation, and AggregateError 503 sanitization', async () => {
+  assert.equal(isLocalPgHost('127.0.0.1'), true);
+  assert.equal(isLocalPgHost('localhost'), true);
+  assert.equal(isLocalPgHost('::1'), true);
+  assert.equal(isLocalPgHost('10.0.0.5'), false);
+  assert.equal(isLocalPgHost('db.example.com'), false);
+
+  // Cloud Run container with local PG defaults activates managed PG bootstrap
+  assert.equal(
+    shouldUseManagedPgBootstrap({
+      platform: 'linux',
+      env: { NODE_ENV: 'production', K_SERVICE: 'ais-pre-deploy' } as NodeJS.ProcessEnv,
+      pgHost: '127.0.0.1',
+    }),
+    true
+  );
+
+  // Cloud Run with external Cloud SQL / remote host must NOT run local apt PG bootstrap
+  assert.equal(
+    shouldUseManagedPgBootstrap({
+      platform: 'linux',
+      env: { NODE_ENV: 'production', K_SERVICE: 'ais-pre-deploy' } as NodeJS.ProcessEnv,
+      pgHost: '10.12.0.4',
+    }),
+    false
+  );
+
+  // Dev sandbox serves Vite middleware (not static dist/) even if K_SERVICE & dist/ exist
+  assert.equal(
+    shouldServeBuiltDist({
+      platform: 'linux',
+      distExists: true,
+      env: {
+        NODE_ENV: 'development',
+        K_SERVICE: 'ais-dev-sandbox',
+        CONTROL_PLANE_PORT: '8081',
+        NGINX_PORT: '8080',
+      } as NodeJS.ProcessEnv,
+    }),
+    false
+  );
+
+  // Cloud Run deployment (no control plane) serves built dist/
+  assert.equal(
+    shouldServeBuiltDist({
+      platform: 'linux',
+      distExists: true,
+      env: { NODE_ENV: 'production', K_SERVICE: 'ais-pre-deploy' } as NodeJS.ProcessEnv,
+    }),
+    true
+  );
+
+  const script = buildManagedPgBootstrapScript(
+    true,
+    { port: 5432, database: 'medinest', user: 'postgres' },
+    '/workspace/data'
+  );
+  assert.match(script, /postgresql-15 postgresql-client-15/);
+  assert.match(script, /postgresql postgresql-client/);
+  assert.match(script, /CREATE DATABASE \\"medinest\\"/);
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('bash', ['-n', '-c', script]);
+  assert.throws(
+    () => buildManagedPgBootstrapScript(false, { port: 5432, database: 'medinest; DROP', user: 'postgres' }),
+    /Unsafe PostgreSQL database identifier/
+  );
+
+  const aggErr = new AggregateError(
+    [Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' })],
+    'connect ECONNREFUSED'
+  );
+  assert.equal(extractErrorCode(aggErr), 'ECONNREFUSED');
+  assert.equal(isTransientDbConnectionError(aggErr), true);
+  assert.equal(sanitizeHttpError(aggErr).status, 503);
+});
+
 

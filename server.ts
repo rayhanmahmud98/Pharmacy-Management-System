@@ -6,50 +6,29 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createServer as createViteServer } from 'vite';
-import { cleanupExpiredOperationalState, closeDb, getDb, sanitizeHttpError } from './server/db.ts';
+import {
+  cleanupExpiredOperationalState,
+  closeDb,
+  getDb,
+  getPgConnectionDetails,
+  isTransientDbConnectionError,
+  resetDbInitializationState,
+  sanitizeHttpError,
+} from './server/db.ts';
+import {
+  buildManagedPgBootstrapScript,
+  findInstalledPgCtl,
+  isAiStudioDevSandboxEnv,
+  isCloudRunRuntimeEnv,
+  shouldServeBuiltDist,
+  shouldUseManagedPgBootstrap,
+} from './server/pgBootstrap.ts';
 import { resolveSessionMiddleware } from './server/auth.ts';
 import { buildApiRouter } from './server/routes.ts';
 import { seedDatabaseIfEmpty } from './server/seed.ts';
 import { startDailyBackupScheduler, stopDailyBackupScheduler } from './server/services/backupService.ts';
 
 const execFileAsync = promisify(execFile);
-
-const isAiStudioDevSandbox =
-  process.env.NODE_ENV !== 'production' &&
-  process.platform === 'linux' &&
-  Boolean(process.env.CONTROL_PLANE_PORT && process.env.NGINX_PORT);
-
-function buildSandboxPgBootstrapScript(installIfMissing: boolean): string {
-  const dataDir = path.resolve(process.cwd(), 'data', 'pg15');
-  const installStep = installIfMissing
-    ? `if [ ! -x /usr/lib/postgresql/15/bin/pg_ctl ]; then
-         DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
-         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-           -o Dpkg::Options::="--path-exclude=/var/log/*" \
-           -o Dpkg::Options::="--force-confdef" \
-           -o Dpkg::Options::="--force-confold" \
-           postgresql-15 postgresql-client-15 < /dev/null;
-       fi`
-    : '';
-  return `set -e
-${installStep}
-if [ ! -x /usr/lib/postgresql/15/bin/pg_ctl ]; then exit 1; fi
-id postgres >/dev/null 2>&1 || adduser --system --group --no-create-home --home /var/lib/postgresql --shell /bin/bash postgres
-mkdir -p "${dataDir}" /var/run/postgresql /var/tmp/postgresql-logs
-chown -R postgres:postgres "${dataDir}" /var/run/postgresql /var/tmp/postgresql-logs
-chmod 700 "${dataDir}"
-if [ ! -f "${dataDir}/PG_VERSION" ]; then
-  su -s /bin/bash postgres -c "/usr/lib/postgresql/15/bin/initdb -D '${dataDir}' -U postgres -E UTF8 --locale=C.UTF-8 --auth-local=trust --auth-host=trust"
-fi
-if ! /usr/lib/postgresql/15/bin/pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
-  su -s /bin/bash postgres -c "/usr/lib/postgresql/15/bin/pg_ctl -D '${dataDir}' -l /var/tmp/postgresql-logs/postgresql.log -o '-k /var/run/postgresql -h 127.0.0.1 -p 5432' start"
-fi
-/usr/lib/postgresql/15/bin/pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1
-psql -h 127.0.0.1 -U postgres -d postgres -tc "SELECT 1 FROM pg_database WHERE datname = 'medinest'" | grep -q 1 || \
-  psql -h 127.0.0.1 -U postgres -d postgres -c "CREATE DATABASE medinest ENCODING 'UTF8';"
-`;
-}
 
 function getLanUrls(port: number): string[] {
   const ifaces = os.networkInterfaces();
@@ -74,38 +53,96 @@ function getLanUrls(port: number): string[] {
 }
 
 async function startServer() {
-  if (isAiStudioDevSandbox && fs.existsSync('/usr/lib/postgresql/15/bin/pg_ctl')) {
-    try {
-      execFileSync('bash', ['-c', buildSandboxPgBootstrapScript(false)], { stdio: 'inherit' });
-    } catch (err) {
-      console.warn('Dev sandbox PostgreSQL pre-start warning:', (err as Error).message);
-    }
-  }
+  const cfg = getPgConnectionDetails();
+  const isDevSandbox = isAiStudioDevSandboxEnv();
+  const isCloudRun = isCloudRunRuntimeEnv();
+  const managedPg = shouldUseManagedPgBootstrap({ pgHost: cfg.host });
 
-  try {
+  let shuttingDown = false;
+  let serverListening = false;
+  let dbReadyForScheduler = false;
+  let backgroundBootstrapStarted = false;
+
+  const initializeDbAndServices = async () => {
+    resetDbInitializationState();
     await getDb();
     await seedDatabaseIfEmpty();
     await cleanupExpiredOperationalState();
-  } catch (err) {
-    if (!isAiStudioDevSandbox) {
-      throw err;
+    dbReadyForScheduler = true;
+    if (serverListening && !shuttingDown && process.env.NODE_ENV !== 'test') {
+      startDailyBackupScheduler();
     }
-    console.warn('PostgreSQL unavailable at dev sandbox startup; binding port and bootstrapping in background...');
-    void execFileAsync('bash', ['-c', buildSandboxPgBootstrapScript(true)], { maxBuffer: 16 * 1024 * 1024 })
+  };
+
+  const runBackgroundManagedPgBootstrap = () => {
+    if (backgroundBootstrapStarted || shuttingDown) return;
+    backgroundBootstrapStarted = true;
+    void execFileAsync('bash', ['-c', buildManagedPgBootstrapScript(true, cfg)], { maxBuffer: 16 * 1024 * 1024 })
       .then(async () => {
-        await getDb();
-        await seedDatabaseIfEmpty();
-        await cleanupExpiredOperationalState();
-        console.log('Dev sandbox PostgreSQL bootstrap complete.');
+        if (shuttingDown) return;
+        await initializeDbAndServices();
+        console.log('Managed PostgreSQL bootstrap complete.');
       })
       .catch((bootErr) => {
-        console.error('Dev sandbox PostgreSQL bootstrap failed:', bootErr);
+        console.error('Managed PostgreSQL bootstrap failed:', bootErr);
       });
+  };
+
+  const runBackgroundExternalDbRetry = () => {
+    if (backgroundBootstrapStarted || shuttingDown) return;
+    backgroundBootstrapStarted = true;
+    void (async () => {
+      const delays = [3000, 5000, 8000, 12000, 20000, 30000];
+      let attempt = 0;
+      while (!shuttingDown) {
+        const waitMs = delays[Math.min(attempt, delays.length - 1)];
+        attempt += 1;
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        if (shuttingDown) return;
+        try {
+          await initializeDbAndServices();
+          console.log('PostgreSQL connection established after startup retry.');
+          return;
+        } catch (retryErr) {
+          console.warn('Waiting for PostgreSQL to accept connections:', (retryErr as Error).message);
+        }
+      }
+    })();
+  };
+
+  const installedPgCtl = managedPg ? findInstalledPgCtl() : null;
+  if (managedPg && installedPgCtl) {
+    try {
+      execFileSync('bash', ['-c', buildManagedPgBootstrapScript(false, cfg)], { stdio: 'inherit' });
+    } catch (err) {
+      console.warn('Container PostgreSQL pre-start warning:', (err as Error).message);
+    }
+  }
+
+  if (managedPg && !installedPgCtl) {
+    console.warn('PostgreSQL binary not installed yet; binding HTTP port immediately and bootstrapping in background...');
+    runBackgroundManagedPgBootstrap();
+  } else if (isCloudRun || isDevSandbox) {
+    const initAttempt = initializeDbAndServices().catch((err) => {
+      if (shuttingDown) return;
+      if (managedPg) {
+        console.warn('PostgreSQL unavailable at container startup; bootstrapping in background...');
+        runBackgroundManagedPgBootstrap();
+      } else if (isTransientDbConnectionError(err)) {
+        console.warn('PostgreSQL temporarily unreachable at cloud startup; retrying in background...');
+        runBackgroundExternalDbRetry();
+      } else {
+        console.error('Initial PostgreSQL setup error (continuing HTTP server in degraded mode):', (err as Error).message);
+      }
+    });
+    await Promise.race([initAttempt, new Promise((resolve) => setTimeout(resolve, 1500))]);
+  } else {
+    await initializeDbAndServices();
   }
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
+  app.set('trust proxy', process.env.TRUST_PROXY === 'true' || isCloudRun ? 1 : false);
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -120,10 +157,11 @@ async function startServer() {
 
   app.use('/api', buildApiRouter());
 
-  const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
+  const serveStaticDist = shouldServeBuiltDist({ distExists: fs.existsSync(distDir) });
 
-  if (!isProd || !fs.existsSync(distDir)) {
+  if (!serveStaticDist) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -163,18 +201,17 @@ async function startServer() {
   }, 6 * 60 * 60 * 1000);
   cleanupTimer.unref();
 
-  if (process.env.NODE_ENV !== 'test') {
-    startDailyBackupScheduler();
-  }
-
   const server = app.listen(PORT, HOST, () => {
+    serverListening = true;
+    if (dbReadyForScheduler && !shuttingDown && process.env.NODE_ENV !== 'test') {
+      startDailyBackupScheduler();
+    }
     console.log(`MediNest Pharmacy Management Server running on ${HOST}:${PORT}`);
     for (const u of getLanUrls(PORT)) {
       console.log(`  Access URL: ${u}`);
     }
   });
 
-  let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
