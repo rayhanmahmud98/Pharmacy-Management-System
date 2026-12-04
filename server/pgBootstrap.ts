@@ -47,6 +47,120 @@ export function shouldServeBuiltDist(options: {
   return Boolean(env.K_SERVICE) && !isAiStudioDevSandboxEnv(env, platform);
 }
 
+export const AI_STUDIO_FRAME_ANCESTORS = [
+  "'self'",
+  'https://aistudio.google.com',
+  'https://makersuite.google.com',
+  'https://aistudio.corp.google.com',
+  'https://aistudio-prod.corp.google.com',
+  'https://aistudio-preprod.corp.google.com',
+  'https://aistudio-staging.corp.google.com',
+  'https://aistudio-autopush.corp.google.com',
+  'https://aistudio-dev.corp.google.com',
+  'https://aistudio-internal.corp.google.com',
+  'https://aistudio-preprod-internal.corp.google.com',
+  'https://aistudio-staging-internal.corp.google.com',
+  'https://aistudio-autopush-internal.corp.google.com',
+  'https://aistudio-dev-internal.corp.google.com',
+  'https://localhost.corp.google.com:26001',
+].join(' ');
+
+export function getTrustedAiStudioPreviewHosts(env: NodeJS.ProcessEnv = process.env): Set<string> {
+  const hosts = new Set<string>();
+  const addHost = (raw: string | undefined) => {
+    if (!raw) return;
+    const hostname = raw.trim().toLowerCase().replace(/:\d+$/, '');
+    if (hostname && hostname !== '*' && !hostname.startsWith('.')) {
+      hosts.add(hostname);
+    }
+  };
+
+  if (env.APP_URL) {
+    try {
+      const hostname = new URL(env.APP_URL).hostname.toLowerCase();
+      addHost(hostname);
+      if (/^ais-dev-.+\.run\.app$/.test(hostname)) {
+        addHost(hostname.replace(/^ais-dev-/, 'ais-pre-'));
+      }
+    } catch {
+      // Ignore invalid APP_URL
+    }
+  }
+
+  if (env.NG_ALLOWED_HOSTS) {
+    for (const entry of env.NG_ALLOWED_HOSTS.split(',')) {
+      addHost(entry);
+    }
+  }
+
+  return hosts;
+}
+
+export function isTrustedAiStudioPreviewHost(
+  rawHost: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (!rawHost) return false;
+  const first = rawHost.split(',')[0]?.trim().toLowerCase() || '';
+  const hostname = first.replace(/:\d+$/, '');
+  if (!hostname) return false;
+
+  const allowed = getTrustedAiStudioPreviewHosts(env);
+  if (allowed.has(hostname)) return true;
+
+  const serviceName = env.K_SERVICE?.trim().toLowerCase();
+  if (serviceName && hostname.startsWith(`${serviceName}-`) && hostname.endsWith('.run.app')) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface PreviewRequestLike {
+  secure?: boolean;
+  get(name: string): string | undefined;
+}
+
+export function isTrustedAiStudioPreviewRequest(
+  req: PreviewRequestLike,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (!isAiStudioDevSandboxEnv(env, platform) && !isCloudRunRuntimeEnv(env, platform)) {
+    return false;
+  }
+  const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0]?.trim().toLowerCase();
+  const isHttps = Boolean(req.secure || forwardedProto === 'https');
+  if (!isHttps) {
+    return false;
+  }
+  const effectiveHost = req.get('x-forwarded-host') || req.get('host');
+  return isTrustedAiStudioPreviewHost(effectiveHost, env);
+}
+
+export function getSessionCookieOptions(
+  req: PreviewRequestLike,
+  maxAgeMs?: number,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): {
+  httpOnly: boolean;
+  sameSite: 'lax' | 'none';
+  secure: boolean;
+  path: string;
+  maxAge?: number;
+} {
+  const isPreview = isTrustedAiStudioPreviewRequest(req, env, platform);
+  const isHttps = Boolean(req.secure || env.COOKIE_SECURE === 'true');
+  return {
+    httpOnly: true,
+    sameSite: isPreview ? 'none' : 'lax',
+    secure: isPreview ? true : isHttps,
+    path: '/',
+    ...(maxAgeMs !== undefined ? { maxAge: maxAgeMs } : {}),
+  };
+}
+
 export function findInstalledPgCtl(): string | null {
   const base = '/usr/lib/postgresql';
   if (!fs.existsSync(base)) return null;

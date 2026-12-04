@@ -2,7 +2,7 @@
 
 This runbook translates MediNest's verified codebase into an on-site Windows deployment, multi-counter LAN validation, hardware checklist, staff onboarding guide, and supervised pilot plan.
 
-> **Important**: Only items tested against actual target Windows PCs, USB scanners, and physical thermal/laser printers should be checked off during on-site cutover. Automated software tests on Linux do not validate physical Windows hardware.
+> **Important**: Only items tested against actual target Windows PCs, USB scanners, and physical thermal/laser printers should be checked off during on-site cutover. Automated software tests on Linux do not validate physical Windows hardware. See [`docs/WINDOWS_DEPLOYMENT_CHECKLIST.md`](./WINDOWS_DEPLOYMENT_CHECKLIST.md) for the step-by-step 16-area, 3-stage validation checklist (currently **`0 / 16` Windows tests executed**, with Stage 2/3 HTTPS TLS, BitLocker encryption-at-rest, and off-server audit-anchor gates).
 
 ---
 

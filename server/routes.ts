@@ -13,6 +13,7 @@ import {
   uuid,
   withTransaction,
 } from './db.ts';
+import { getSessionCookieOptions } from './pgBootstrap.ts';
 import {
   SESSION_COOKIE_NAME,
   checkLoginRateLimit,
@@ -332,13 +333,7 @@ export function buildApiRouter() {
       });
 
       const user = await loadAuthUserById(row.id);
-      const isHttps = req.secure || process.env.COOKIE_SECURE === 'true';
-      res.cookie(SESSION_COOKIE_NAME, token, {
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: isHttps,
-        maxAge: ttlMs,
-      });
+      res.cookie(SESSION_COOKIE_NAME, token, getSessionCookieOptions(req, ttlMs));
       res.json({ user });
     })
   );
@@ -368,8 +363,9 @@ export function buildApiRouter() {
           });
         });
       }
-      res.clearCookie(SESSION_COOKIE_NAME);
-      res.clearCookie('shifarx_session');
+      const clearCookieOpts = getSessionCookieOptions(req);
+      res.clearCookie(SESSION_COOKIE_NAME, clearCookieOpts);
+      res.clearCookie('shifarx_session', clearCookieOpts);
       res.json({ ok: true });
     })
   );

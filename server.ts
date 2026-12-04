@@ -16,10 +16,12 @@ import {
   sanitizeHttpError,
 } from './server/db.ts';
 import {
+  AI_STUDIO_FRAME_ANCESTORS,
   buildManagedPgBootstrapScript,
   findInstalledPgCtl,
   isAiStudioDevSandboxEnv,
   isCloudRunRuntimeEnv,
+  isTrustedAiStudioPreviewRequest,
   shouldServeBuiltDist,
   shouldUseManagedPgBootstrap,
 } from './server/pgBootstrap.ts';
@@ -144,9 +146,14 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', process.env.TRUST_PROXY === 'true' || isCloudRun ? 1 : false);
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    if (isTrustedAiStudioPreviewRequest(req)) {
+      res.setHeader('Content-Security-Policy', `frame-ancestors ${AI_STUDIO_FRAME_ANCESTORS}`);
+    } else {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+    }
     res.setHeader('Referrer-Policy', 'same-origin');
     next();
   });

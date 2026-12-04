@@ -2,8 +2,8 @@
 **Product:** MediNest — Offline-First Pharmacy Management Software
 
 ## 1. Environment & Stack Adaptation Note
-- **Runtime Host:** This workspace executes as a full-stack Node.js v22 + Express (`server.ts`) + React + Tailwind CSS application on `0.0.0.0:3000` (configurable via `BIND_HOST` and `PORT`) with `node:sqlite` (SQLite 3 in WAL mode + native SQLite Online Backup API).
-- **Zero-Compromise Business Invariants:** Every financial, inventory, FEFO, manual unit conversion, RBAC, hash-chained audit, backup SHA-256 verification, and atomic HTTP idempotency invariant is enforced in the backend service layer inside atomic SQLite transactions (`BEGIN IMMEDIATE ... COMMIT / ROLLBACK`, with SQLite `SAVEPOINT` support for nested transaction boundaries).
+- **Runtime Host:** This workspace executes as a full-stack Node.js v22 + Express (`server.ts`) + React + Tailwind CSS application on `0.0.0.0:3000` (configurable via `BIND_HOST` and `PORT`) backed by **PostgreSQL 15+** via `pg` (`pg_dump` / `pg_restore` custom-format backups, plus `tools/migrate_sqlite_to_pg.ts` for legacy SQLite data migration).
+- **Zero-Compromise Business Invariants:** Every financial, inventory, FEFO, manual unit conversion, RBAC, hash-chained audit, backup SHA-256 verification, and atomic HTTP idempotency invariant is enforced in the backend service layer inside atomic PostgreSQL transactions (`BEGIN ... COMMIT / ROLLBACK`, with `SAVEPOINT` support for nested transaction boundaries, `SELECT ... FOR UPDATE` row locks, and `pg_advisory_xact_lock` serialization).
 
 ## 2. Database Schema & Entity Model (UUID PKs + Human-Readable Numbers)
 - **Core & Settings:** `pharmacy_settings` (pharmacy name, drug license no, address, phone, email, website, currency, timezone, default low-stock threshold, session timeout, logo, expiry warning days, backup retention, printer type, setup_completed).
@@ -24,4 +24,4 @@
 5. **Cash Drawer Isolation:** MFS (`bKash`, `Nagad`, `Rocket`), `Bank`, and `Card` payments update invoice/due balances but NEVER mutate physical `cash_movements`.
 6. **Inspection-First & Proportional Returns:** Customer returns never auto-restock without explicit `disposition`. Return valuation honors proportional invoice-level discounts (`effective_line_total`), rejects cumulative duplicate return lines exceeding sold/purchased quantities, caps cash/MFS/bank refunds to remaining invoice `paid_amount`, and settles unpaid invoice dues before creating party advance credit.
 7. **Permission Precedence:** `1. Inactive user -> DENY` -> `2. is_super_admin -> ALLOW` -> `3. User Override (ALLOW/DENY)` -> `4. Role Permission -> ALLOW/DENY`.
-8. **Backup Integrity:** Restoring a backup verifies its stored SHA-256 checksum, validates SQLite `PRAGMA integrity_check`, captures a `PRE_RESTORE` backup, and rolls back automatically if post-restore verification fails.
+8. **Backup Integrity:** Creating and restoring a backup uses `pg_dump --format=custom`, validates TOC integrity with `pg_restore --list`, verifies its stored SHA-256 checksum, captures a `PRE_RESTORE` backup, restores atomically (`--single-transaction`), and rolls back automatically if post-restore audit or inventory verification fails.
