@@ -7,15 +7,28 @@ This guide covers end-to-end production deployment of **MediNest** on a Windows 
 ## Section A — Clean Windows Installation Guide (Step-by-Step)
 
 1. **Confirm Host Machine Prerequisites**:
-   - OS: **Windows 11 Pro** or a currently supported **Windows Server** edition (e.g., Windows Server 2022 / 2025, 64-bit, TPM 2.0 + BitLocker-capable), connected to a UPS battery backup. *(Windows 10 version 22H2 reached end of support on October 14, 2025; ordinary Windows 10 Pro is **not** an approved real-data pilot or production host and is limited to optional Stage 1 isolated compatibility testing unless a specifically eligible **LTSC** edition or active **ESU** arrangement is verified and documented with its edition, version, and support/ESU validity.)*
-   - Install **Node.js v22 LTS** (64-bit Windows installer; `server.ts` executes natively under Node 22). Verify with `node -v`.
+   - OS:
+     - **Stage 1 Local Synthetic Testing:** Any 64-bit **Windows 10 or Windows 11** PC (Home or Pro) or **Windows Server** capable of running Node.js 22 LTS and PostgreSQL 15 suffices for local synthetic-data testing (BitLocker is not required for Stage 1 synthetic data).
+     - **Stage 2 Pilot & Stage 3 Production:** Requires **Windows 11 Pro** or a currently supported **Windows Server** edition (`2022` / `2025`, 64-bit, TPM 2.0 + BitLocker-capable), connected to a UPS battery backup. *(Windows 10 version 22H2 reached end of support on October 14, 2025; ordinary Windows 10 Pro is **not** an approved real-data pilot or production host unless a specifically eligible **LTSC** edition or active **ESU** arrangement is verified and documented with its edition, version, and support/ESU validity.)*
+   - Install **Node.js v22.18+ LTS** (64-bit Windows installer; `server.ts` executes natively under Node 22). Verify with `node -v`.
    - Install **PostgreSQL 15 or 16** for Windows (keep *Command Line Tools* checked so `pg_dump.exe` and `pg_restore.exe` are installed in `C:\Program Files\PostgreSQL\15\bin`).
    - Install **NSSM (Non-Sucking Service Manager)** and place `nssm.exe` in `C:\Tools\nssm\` (or on system `PATH`).
-2. **Create Least-Privilege PostgreSQL Database & Role**:
-   Open `psql` (as `postgres`) and run:
-   ```sql
-   CREATE ROLE medinest_app WITH LOGIN PASSWORD 'STRONG_UNIQUE_PASSWORD';
-   CREATE DATABASE medinest OWNER medinest_app ENCODING 'UTF8';
+2. **Create Least-Privilege PostgreSQL Database & Role (Separate `psql` Invocations)**:
+   Run `CREATE ROLE`, password assignment (`\password`), and `CREATE DATABASE` in **separate `psql` invocations** (`CREATE DATABASE` cannot execute inside a transaction block or multi-statement `psql -c` command):
+   ```powershell
+   # Invocation 1: Create non-superuser role (prompts interactively for postgres password)
+   & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+     -c "CREATE ROLE medinest_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+
+   # Invocation 2: Assign medinest_app password securely via masked interactive prompt
+   & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d postgres
+   # Inside psql prompt:
+   #   \password medinest_app
+   #   \q
+
+   # Invocation 3 (separate invocation): Create database owned by medinest_app
+   & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+     -c "CREATE DATABASE medinest OWNER medinest_app ENCODING 'UTF8';"
    ```
    Verify `pg_hba.conf` uses `scram-sha-256` authentication and `postgresql.conf` keeps `listen_addresses = 'localhost'` (so PostgreSQL port `5432` stays local to the host).
 3. **Prepare Persistent Data & Application Folders**:
@@ -25,7 +38,9 @@ This guide covers end-to-end production deployment of **MediNest** on a Windows 
    Copy `.env.example` to `C:\MediNest\.env` and set:
    ```ini
    PORT=3000
-   BIND_HOST=0.0.0.0
+   # Use 127.0.0.1 for host-only local testing (or behind local TLS proxy in Stage 2/3);
+   # use 0.0.0.0 ONLY when isolated local LAN access is required during Stage 1 testing.
+   BIND_HOST=127.0.0.1
    NODE_ENV=production
    COOKIE_SECURE=false
    TRUST_PROXY=false
@@ -34,7 +49,7 @@ This guide covers end-to-end production deployment of **MediNest** on a Windows 
    PGPORT=5432
    PGDATABASE=medinest
    PGUSER=medinest_app
-   PGPASSWORD=STRONG_UNIQUE_PASSWORD
+   PGPASSWORD=<set-strong-unique-password-in-ACL-protected-env>
    PGSSL=disable
    PGPOOL_MAX=20
    PG_CONNECT_RETRIES=6
@@ -106,21 +121,22 @@ Once installed with `tools\windows-install-service.ps1`, manage `MediNestServer`
 
 ## Section C — Multi-PC LAN & Firewall Hardening
 
-1. **Static IP & DNS Stability**:
-   - Assign a fixed IPv4 (e.g., `192.168.1.25`) on the host Ethernet adapter or bind a DHCP reservation to the host's MAC address in the pharmacy router. Avoid relying on Wi-Fi or DHCP-changing leases on the server PC.
-   - Counter PCs connect via `http://192.168.1.25:3000` (or internal hostname if local DNS resolves cleanly).
+1. **Host-Only vs. Isolated LAN & Static IP Stability**:
+   - For single-PC local testing on the host machine only, set `BIND_HOST=127.0.0.1` and access `http://127.0.0.1:3000`.
+   - Set `BIND_HOST=0.0.0.0` **only** when isolated local LAN access from test counter PCs is required (Stage 1 synthetic data); assign a fixed LAN IPv4 (e.g., `192.168.1.25`) or router MAC-DHCP reservation.
    - `getLanUrls()` automatically ignores `169.254.x.x` link-local APIPA addresses and prioritizes RFC1918 LAN IPv4 addresses.
-2. **Windows Defender Firewall Rules**:
-   - **Allow**: Inbound TCP port `3000` scoped to `-Profile Private -RemoteAddress LocalSubnet` (pharmacy LAN subnet only).
-   - **Do NOT expose**: PostgreSQL TCP port `5432` to Public or external LAN networks unless remote DB tools are strictly required over a segmented admin VLAN.
+2. **Windows Defender Firewall Rules & Public Internet Prohibition**:
+   - **Prohibited:** **Never** expose MediNest (`3000`/`443`) or PostgreSQL (`5432`) to the **public internet** (no router port forwarding, no WAN exposure, no `Allow` rules on the `Public` Windows Firewall profile).
+   - **Stage 1 Isolated LAN HTTP (Synthetic Data Only):** Allow inbound TCP port `3000` scoped strictly to `-Profile Private -RemoteAddress LocalSubnet` (disable this rule when testing host-only `127.0.0.1` or when cutting over to Stage 2/3 HTTPS `443`).
+   - **Do NOT expose PostgreSQL TCP port `5432`** to counter PCs, `Public` profiles, or external networks; keep `listen_addresses = 'localhost'`.
    - Verify active rules:
      ```powershell
      Get-NetFirewallRule -DisplayName "MediNest*" | Format-Table DisplayName, Profile, Enabled, Action
      ```
-3. **Browser & Session Behavior Across LAN**:
+3. **Browser & Session Behavior Across Local / LAN**:
    - `express-rate-limit` / login attempt throttling uses real socket IP (`TRUST_PROXY=false`) so clients cannot spoof `X-Forwarded-For`.
    - `localStorage` stores only non-sensitive UI counter preference (`medinest_counter_code`); auth cookies are HttpOnly `SameSite=Lax`.
-   - Note for HTTPS upgrades later: if a local Caddy/Nginx TLS reverse proxy is placed in front of Node on port `443`, set `COOKIE_SECURE=true` and `TRUST_PROXY=true` in `.env` and restart `MediNestServer`.
+   - Stage 2/3 real-data pilot & production requirement: terminate HTTPS via a local Caddy/Nginx/IIS TLS reverse proxy on port `443`, set `BIND_HOST=127.0.0.1`, `COOKIE_SECURE=true`, and `TRUST_PROXY=true` in `.env`, disable direct LAN access to TCP `3000`, and restart `MediNestServer`.
 
 ---
 
@@ -174,9 +190,11 @@ Once installed with `tools\windows-install-service.ps1`, manage `MediNestServer`
 | **Browser closed or refreshed mid-shift** | Cash session remains `OPEN` on server for that `COUNTER-X`; user session cookie remains valid; simply log back in or refresh. | Verify `Counter ID` selector matches terminal and open drawer totals match. |
 | **Corrupted data / operator disaster** | Restore via **Admin -> Verified PostgreSQL Backups -> Restore**. System verifies SHA-256 + `pg_restore --list`, captures a `PRE_RESTORE` dump, blocks concurrent requests (`503` maintenance lock), restores atomically (`--single-transaction`), verifies audit hash chain & inventory ledger, or auto-rolls back to `PRE_RESTORE` on failure. | Log back in and verify Audit Chain = `VALID` and Ledger Reconciliation = `HEALTHY`. |
 
-### 3. Manual Disaster Restore (If MediNest Web UI Cannot Boot)
+### 3. Isolated Test Restore Drill (`medinest_restore_test`) & Disaster Restore
+For **validation drills** (without risking the live `medinest` database), always create and restore into an isolated **`medinest_restore_test`** database using separate `DROP DATABASE` and `CREATE DATABASE` `psql` invocations—**never** drop or overwrite live `medinest` during a test drill.
+
 If the server disk failed and you are restoring onto a clean Windows host:
-1. Reinstall PostgreSQL 15+, create empty database `medinest` owned by `medinest_app`.
+1. Reinstall PostgreSQL 15+, then create non-superuser role `medinest_app` and empty database `medinest` in separate `psql` invocations (Section A, Step 2).
 2. Verify off-site archive checksum:
    ```powershell
    Get-FileHash E:\MediNestOffsiteBackups\medinest-pg-backup-*.dump -Algorithm SHA256

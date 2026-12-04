@@ -9,18 +9,18 @@
 
 Every validation area below specifies its applicability across three distinct deployment stages:
 
-1. **Stage 1 — Isolated Laboratory Validation (Synthetic / Seeded Data Only)**
-   - Dedicated non-production **Windows 11 Pro** or supported **Windows Server** lab PC and isolated test LAN. Windows 10 (including ordinary Windows 10 Pro 22H2, which reached end of support on October 14, 2025) may be used strictly as an optional **Stage 1 isolated compatibility-testing platform** only.
-   - Plain HTTP (`BIND_HOST=0.0.0.0`, `TRUST_PROXY=false`, `COOKIE_SECURE=false`) is permitted **strictly** for lab verification with synthetic/seeded data.
-   - Destructive fault-injection tests (Test 5A, Test 5B-1, Test 16 scoped PID termination) are restricted to this stage.
+1. **Stage 1 — Isolated Laboratory / Local Testing (Synthetic / Seeded Data Only)**
+   - Local 64-bit **Windows 10 or Windows 11** PC (Home or Pro) or **Windows Server** PC running Node.js v22.18+ LTS and PostgreSQL 15 on the host or an isolated local test network. *(TPM 2.0, BitLocker, Windows 11 Pro/Server production OS policy, TLS reverse proxy, and physical scanner/printer hardware are **not** required for Stage 1 synthetic-data compatibility testing.)*
+   - **Network Scope:** Use `BIND_HOST=127.0.0.1` for host-only local testing, or `BIND_HOST=0.0.0.0` **only** when isolated LAN access from test counter browsers is required (`TRUST_PROXY=false`, `COOKIE_SECURE=false`). Keep PostgreSQL port `5432` loopback-only and **never** expose MediNest or PostgreSQL to the public internet.
+   - **Stage 1 Functional Coverage:** Authentication, RBAC, inventory, batch FEFO, POS, finance, returns, internal audit-chain integrity, local backup & isolated `medinest_restore_test` restore, Windows service crash/pool recovery (**Test 5A** & **Test 5B-1**), Windows reboot recovery (**Test 15**), and lab unexpected shutdown (**Test 16**). Physical USB barcode scanner (**Test 13**), receipt printer (**Test 14**), and production controls are **deferred to Stage 2/3**.
 2. **Stage 2 — Controlled Real-Data Pilot (Parallel Ledger Operation)**
    - Live pharmacy workstation(s) running alongside existing paper/POS register; do **not** decommission existing billing ledgers during Stage 2.
    - **Mandatory Security, OS & Confidentiality Gates before entering real data:**
      - **Supported Host OS:** **Windows 11 Pro** or a currently supported **Windows Server** edition (`2022` / `2025`, 64-bit). Ordinary **Windows 10 Pro** (22H2 EOL October 14, 2025) is **NOT approved** as a Stage 2 or Stage 3 host. A Windows 10 host is permitted **only** if a specifically eligible **LTSC** edition or active **Extended Security Updates (ESU)** arrangement is verified, with its exact edition, version/build, and support/ESU validity documented in Test 1 evidence.
-     - Local TLS reverse proxy terminating **HTTPS on TCP `443`** in front of MediNest (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`; TCP `3000` LAN rule disabled).
+     - Local TLS reverse proxy terminating **HTTPS on TCP `443`** in front of MediNest (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`; TCP `3000` LAN rule disabled; public internet exposure strictly prohibited).
      - **BitLocker** on the host OS/data drive and **BitLocker To Go** on rotated off-site USB backup drives (with offline 48-digit Recovery Password custody).
      - Daily off-server **Audit Hash-Chain Anchor** recorded alongside off-site backups.
-     - Physical USB barcode scanner, receipt printer (`80mm Thermal` / `A5` / `A4`), and multi-counter (`COUNTER-1`, `COUNTER-2`, ...) testing completed on-site.
+     - Physical USB barcode scanner (**Test 13**), receipt printer (**Test 14**: `80mm Thermal` / `A5` / `A4`), and multi-counter (`COUNTER-1`, `COUNTER-2`, ...) testing completed on-site.
 3. **Stage 3 — Production Go-Live (Primary Pharmacy System)**
    - **No-Go** until `16 / 16` applicable checks pass with collected evidence on an approved supported OS (**Windows 11 Pro**, supported **Windows Server**, or documented LTSC/active ESU exception), a secondary-PC BitLocker key-recovery drill succeeds, and an isolated test-database restore drill succeeds.
    - Live destructive process-kill injection (Test 16) is **prohibited** in Stage 3; UPS graceful shutdown readiness is used instead.
@@ -40,21 +40,21 @@ Every validation area below specifies its applicability across three distinct de
 
 | Test # | Validation Area | Stage Scope | Windows Status |
 | --- | --- | --- | --- |
-| 1 | PostgreSQL 15 Installation & Configuration | Stage 1, 2, 3 | `[ ] NOT RUN` |
-| 2 | Database Initialization & Connection Verification | Stage 1, 2, 3 | `[ ] NOT RUN` |
-| 3 | Node.js 22 Runtime Compatibility | Stage 1, 2 | `[ ] NOT RUN` |
-| 4 | Production Build & Startup | Stage 1, 2, 3 | `[ ] NOT RUN` |
+| 1 | PostgreSQL 15 Installation & Configuration | Stage 1 (Local), Stage 2, 3 | `[ ] NOT RUN` |
+| 2 | Database Initialization & Connection Verification | Stage 1 (Local), Stage 2, 3 | `[ ] NOT RUN` |
+| 3 | Node.js 22 Runtime Compatibility | Stage 1 (Local), Stage 2 | `[ ] NOT RUN` |
+| 4 | Production Build & Startup | Stage 1 (Local), Stage 2, 3 | `[ ] NOT RUN` |
 | 5 | Windows Service Installation & Recovery (**Test 5A** & **Test 5B-1**; *5B-2 deferred*) | Stage 1 (5A/5B-1), Stage 2/3 (status only) | `[ ] NOT RUN` |
-| 6 | Environment Variables, Secret Management & Service Account ACLs | Stage 1, 2, 3 | `[ ] NOT RUN` |
-| 7 | Pharmacy LAN Access & Firewall Configuration | Stage 1 (HTTP), Stage 2/3 (HTTPS) | `[ ] NOT RUN` |
-| 8 | Authentication, RBAC & Multi-User Testing | Stage 1, 2, 3 | `[ ] NOT RUN` |
-| 9 | Inventory, Batch, FEFO & Stock Reconciliation | Stage 1, 2 | `[ ] NOT RUN` |
-| 10 | Purchase, Sales, Returns & Financial Reconciliation | Stage 1, 2 | `[ ] NOT RUN` |
-| 11 | Backup Scheduling, Verification, Confidentiality (BitLocker) & Restore Drill | Stage 1, 2, 3 | `[ ] NOT RUN` |
-| 12 | Audit Log Integrity & Independent Off-Server Anchoring | Stage 1 (internal), Stage 2/3 (+ anchor) | `[ ] NOT RUN` |
-| 13 | Barcode Scanner Testing | Stage 2, 3 (Hardware on-site) | `[ ] NOT RUN` |
-| 14 | Thermal / A5 Receipt Printer Testing | Stage 2, 3 (Hardware on-site) | `[ ] NOT RUN` |
-| 15 | Windows Restart & Automatic Service Recovery (SCM `DependOnService`) | Stage 1, Stage 2 (windowed) | `[ ] NOT RUN` |
+| 6 | Environment Variables, Secret Management & Service Account ACLs | Stage 1 (Local), Stage 2, 3 | `[ ] NOT RUN` |
+| 7 | Local / Isolated LAN Access & Firewall Configuration | Stage 1 (`127.0.0.1` / Lab LAN HTTP), Stage 2/3 (HTTPS) | `[ ] NOT RUN` |
+| 8 | Authentication, RBAC & Multi-User Testing | Stage 1 (Local), Stage 2, 3 | `[ ] NOT RUN` |
+| 9 | Inventory, Batch, FEFO & Stock Reconciliation | Stage 1 (Local), Stage 2 | `[ ] NOT RUN` |
+| 10 | Purchase, Sales, Returns & Financial Reconciliation | Stage 1 (Local), Stage 2 | `[ ] NOT RUN` |
+| 11 | Backup Scheduling, Verification & Restore Drill *(BitLocker deferred to Stage 2/3)* | Stage 1 (Local Restore Drill), Stage 2/3 (+ BitLocker) | `[ ] NOT RUN` |
+| 12 | Audit Log Integrity *(Off-server anchor deferred to Stage 2/3)* | Stage 1 (Internal Chain), Stage 2/3 (+ Anchor) | `[ ] NOT RUN` |
+| 13 | Barcode Scanner Testing | **Deferred to Stage 2/3** (Physical Scanner) | `[ ] NOT RUN` |
+| 14 | Thermal / A5 Receipt Printer Testing | **Deferred to Stage 2/3** (Physical Printer) | `[ ] NOT RUN` |
+| 15 | Windows Restart & Automatic Service Recovery (SCM `DependOnService`) | Stage 1 (Local), Stage 2 (windowed) | `[ ] NOT RUN` |
 | 16 | Data Persistence After Unexpected Shutdown | Stage 1 (`taskkill`), Stage 3 (UPS audit) | `[ ] NOT RUN` |
 
 ---
@@ -62,12 +62,13 @@ Every validation area below specifies its applicability across three distinct de
 ## Detailed Validation Tests (Tests 1–16)
 
 ### Test 1 — Host OS Eligibility, PostgreSQL 15 Installation & Configuration
-* **Stage Scope:** Stage 1, Stage 2, Stage 3
+* **Stage Scope:** Stage 1 (Local Compatibility), Stage 2, Stage 3
 * **Prerequisites:**
-  * 64-bit **Windows 11 Pro** or currently supported **Windows Server** (`2022` / `2025`) with Administrator access for Stage 2/3. *(Optional **Windows 10** is allowed for Stage 1 isolated compatibility testing only; ordinary Windows 10 Pro 22H2 reached EOL on October 14, 2025 and is not approved for Stage 2/3 unless a specifically eligible **LTSC** edition or active **ESU** arrangement is verified and documented.)*
+  * **Stage 1 Local Synthetic Testing:** Any 64-bit **Windows 10 or Windows 11** PC (Home or Pro) or **Windows Server** PC with Administrator access. *(Production OS support and BitLocker edition gates are **not** required for Stage 1 synthetic testing.)*
+  * **Stage 2 / Stage 3 Real-Data Gate:** 64-bit **Windows 11 Pro** or currently supported **Windows Server** (`2022` / `2025`). Ordinary Windows 10 Pro 22H2 (EOL October 14, 2025) is not approved for Stage 2/3 unless a specifically eligible **LTSC** edition or active **ESU** arrangement is verified and documented.
   * PostgreSQL 15 installer with **Command Line Tools** (`pg_dump.exe`, `pg_restore.exe`, `psql.exe`) selected.
 * **Exact Steps:**
-  1. Verify exact Windows OS caption, version, build, and edition (`Stage 2/3` rejects ordinary EOL Windows 10 Pro 22H2 unless verified LTSC/active ESU documentation is attached):
+  1. Record the Windows OS caption, version, build, and edition (`Stage 1` records OS compatibility baseline; `Stage 2/3` enforces supported Pro/Server + BitLocker or documented LTSC/ESU exception):
      ```powershell
      $os = Get-CimInstance Win32_OperatingSystem
      [PSCustomObject]@{
@@ -91,10 +92,10 @@ Every validation area below specifies its applicability across three distinct de
      ```powershell
      Get-NetTCPConnection -LocalPort 5432 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess
      ```
-* **Expected Result:** Supported OS verified for the target stage (Windows 11 Pro or supported Windows Server, or documented LTSC/ESU exception for Stage 2/3); PostgreSQL 15 service is `Running` with `Automatic` startup; `pg_dump.exe`, `pg_restore.exe`, and `psql.exe` are present; `listen_addresses = 'localhost'` on port `5432`; `pg_hba.conf` enforces `scram-sha-256` (never `trust`).
-* **Pass/Fail Criteria:** PASS if OS meets stage policy (Stage 2/3 fails on ordinary EOL Windows 10 Pro 22H2 without verified LTSC/ESU documentation), loopback binding and `scram-sha-256` auth are active, and required CLI tools exist; FAIL if OS is unsupported/Home, PostgreSQL binds to `0.0.0.0:5432`, uses `trust`, or lacks CLI binaries.
-* **Evidence to Collect:** OS version/edition output (plus LTSC/ESU support validity record if claiming an exception), `Get-Service`, `Get-NetTCPConnection`, and redacted `pg_hba.conf` lines.
-* **Risk if Failed:** Unpatched EOL OS vulnerabilities, unauthenticated local DB access, exposed port `5432` on LAN, or broken backups (`admin.backup`).
+* **Expected Result:** OS recorded (`Stage 1`: any 64-bit Windows 10/11/Server; `Stage 2/3`: Windows 11 Pro, supported Windows Server, or documented LTSC/ESU exception); PostgreSQL 15 service is `Running` with `Automatic` startup; `pg_dump.exe`, `pg_restore.exe`, and `psql.exe` are present; `listen_addresses = 'localhost'` on port `5432`; `pg_hba.conf` enforces `scram-sha-256` (never `trust`).
+* **Pass/Fail Criteria:** PASS in Stage 1 if PostgreSQL 15 runs locally on `127.0.0.1:5432` with `scram-sha-256` and CLI tools present (PASS in Stage 2/3 additionally requires supported OS eligibility); FAIL if PostgreSQL binds to `0.0.0.0:5432`, uses `trust`, or lacks CLI binaries.
+* **Evidence to Collect:** OS version/edition output, `Get-Service`, `Get-NetTCPConnection`, and redacted `pg_hba.conf` lines.
+* **Risk if Failed:** Unauthenticated local DB access, exposed port `5432` on LAN, or broken backups (`admin.backup`).
 
 ---
 
@@ -102,30 +103,37 @@ Every validation area below specifies its applicability across three distinct de
 * **Stage Scope:** Stage 1, Stage 2, Stage 3
 * **Prerequisites:** Test 1 PASS; `postgres` superuser password available.
 * **Exact Steps:**
-  1. Create a non-superuser role `medinest_app` and database `medinest` owned by `medinest_app` (never run MediNest as `postgres` superuser in pilot/production):
+  1. Create a non-superuser role `medinest_app`, set its password interactively, and create database `medinest` in **separate `psql.exe` invocations**. *(CRITICAL: Never execute `CREATE DATABASE` inside a transaction block or combine it with another statement in a single `psql -c "..."` call—PostgreSQL runs multi-statement `-c` strings inside an implicit transaction and will reject `CREATE DATABASE` with SQLSTATE `25001`.)*
      ```powershell
-     $env:PGPASSWORD = "<postgres-superuser-password>"
+     # Invocation 1: Create least-privilege role (prompts interactively for postgres password; no CLI password)
+     & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+       -c "CREATE ROLE medinest_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+
+     # Invocation 2: Assign medinest_app password securely via masked interactive prompt (never in CLI args)
+     & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d postgres
+     # Inside psql interactive prompt:
+     #   \password medinest_app
+     #   \q
+
+     # Invocation 3 (MUST be separate): Create medinest database owned by medinest_app
+     & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+       -c "CREATE DATABASE medinest OWNER medinest_app ENCODING 'UTF8';"
+     ```
+  2. Verify role attributes (`rolsuper = f`) and connection as `medinest_app` using masked `Read-Host -AsSecureString` and `try/finally` environment cleanup:
+     ```powershell
+     $appSec = Read-Host "Enter medinest_app password" -AsSecureString
+     $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $appSec).Password
      try {
-       & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d postgres -c `
-         "CREATE ROLE medinest_app WITH LOGIN PASSWORD '<STRONG_UNIQUE_PASSWORD>'; CREATE DATABASE medinest OWNER medinest_app ENCODING 'UTF8';"
+       & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U medinest_app -d medinest `
+         -c "SELECT current_user, current_database(), rolsuper FROM pg_roles WHERE rolname = current_user;"
      } finally {
        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
      }
      ```
-  2. Verify role attributes (`rolsuper = false`) and connection as `medinest_app`:
-     ```powershell
-     $env:PGPASSWORD = "<STRONG_UNIQUE_PASSWORD>"
-     try {
-       & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U medinest_app -d medinest -c `
-         "SELECT current_user, current_database(), rolsuper FROM pg_roles WHERE rolname = current_user;"
-     } finally {
-       Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-     }
-     ```
-* **Expected Result:** `medinest_app` connects cleanly with `rolsuper = f` and owns `medinest` (`UTF8`). `$env:PGPASSWORD` is cleared from the shell even on error/`Ctrl+C`.
-* **Pass/Fail Criteria:** PASS if `medinest_app` connects and `rolsuper` is `f`; FAIL if superuser privileges are granted or authentication fails.
-* **Evidence to Collect:** Output of role/database query (with passwords redacted).
-* **Risk if Failed:** Over-privileged DB role widens blast radius of SQL bugs or allows unauthorized PostgreSQL system calls.
+* **Expected Result:** All three separate `psql` invocations succeed without transaction-block errors; `medinest_app` connects cleanly with `rolsuper = f` and owns `medinest` (`UTF8`); `$env:PGPASSWORD` is cleared from the PowerShell process even on failure/`Ctrl+C`.
+* **Pass/Fail Criteria:** PASS if `medinest_app` connects, `rolsuper` is `f`, and `medinest` is `UTF8` owned by `medinest_app`; FAIL if superuser privileges are granted, `CREATE DATABASE` fails in a transaction block, or authentication fails.
+* **Evidence to Collect:** Query output (`current_user`, `current_database`, `rolsuper`) with zero passwords visible.
+* **Risk if Failed:** Database initialization fails or over-privileged DB role widens blast radius of errors.
 
 ---
 
@@ -184,7 +192,7 @@ Every validation area below specifies its applicability across three distinct de
      }
      ```
   4. **Stage 1 vs. Stage 2/3 Gate:**
-     - **Stage 1 (Lab):** Confirm `getPgConnectionDetails` initialized `medinest` schema and seeded synthetic demo users (`admin`, `manager`, `cashier`).
+     - **Stage 1 (Local Synthetic):** Set `BIND_HOST=127.0.0.1` for single-PC local testing, or `BIND_HOST=0.0.0.0` **only** when isolated test-LAN browser access is required. Confirm `getPgConnectionDetails` initialized `medinest` schema and seeded synthetic demo users (`admin`, `manager`, `cashier`). Public internet exposure is strictly prohibited.
      - **Stage 2/3 (Pilot/Production):** Confirm local TLS reverse proxy terminates HTTPS on `443` and proxies to `http://127.0.0.1:3000` (`BIND_HOST=127.0.0.1`).
 * **Expected Result:** `dist\index.html` exists; `/api/health` returns `{"ok":true,"database":"medinest",...}`; `/@vite/client` returns production HTML fallback (not Vite HMR JS); `X-Frame-Options` is `SAMEORIGIN` and `Content-Security-Policy` is `frame-ancestors 'self'`.
 * **Pass/Fail Criteria:** PASS if all probes succeed; FAIL if Vite dev server loads, schema init fails, or framing headers are missing.
@@ -225,33 +233,52 @@ Every validation area below specifies its applicability across three distinct de
    [PSCustomObject]@{ OldPid = $oldPid; NewPid = $newNode.ProcessId; HealthOk = $health.ok }
    ```
 
-#### Test 5B-1 — Live PostgreSQL Connection-Pool Recovery (`pg_terminate_backend`)
-1. Record the running `MediNestServer` child `node.exe` PID (`$beforeNode`), terminate active `medinest_app` connections inside PostgreSQL (without touching Windows SCM dependencies), and verify `pg.Pool` (`server/db.ts:200-218`) recovers cleanly on the **exact same** `node.exe` process:
+#### Test 5B-1 — Live PostgreSQL Connection-Pool Recovery (`pg_terminate_backend` + Bounded Polling)
+1. Record the running `MediNestServer` child `node.exe` PID (`$beforeNode`), terminate active `medinest_app` connections inside PostgreSQL (without touching Windows SCM dependencies), and poll `/api/health` with a bounded `15s` timeout (`500 ms` intervals) to prove `pg.Pool` (`server/db.ts:200-218`) recovers cleanly on the **exact same** `node.exe` process:
    ```powershell
    $svc = Get-CimInstance Win32_Service -Filter "Name='MediNestServer'"
    $beforeNode = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($svc.ProcessId) AND Name='node.exe'" | Select-Object -First 1
    if (-not $beforeNode) { throw "Could not find child node.exe under MediNestServer" }
 
-   $env:PGPASSWORD = "<postgres-superuser-password>"
+   $pgSec = Read-Host "Enter postgres superuser password" -AsSecureString
+   $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $pgSec).Password
    try {
-     & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+     & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
        -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'medinest' AND usename = 'medinest_app' AND pid <> pg_backend_pid();"
    } finally {
      Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
    }
 
-   Start-Sleep -Seconds 2
-   $health = Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/health" -TimeoutSec 5
+   # Bounded polling loop (max 15s, 500ms step) — avoids flaky single-attempt checks
+   $deadline = [DateTime]::UtcNow.AddSeconds(15)
+   $health = $null
+   $lastErr = $null
+   while ([DateTime]::UtcNow -lt $deadline) {
+     try {
+       $probe = Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/health" -TimeoutSec 3
+       if ($probe.ok -eq $true) {
+         $health = $probe
+         break
+       }
+     } catch {
+       $lastErr = $_.Exception.Message
+     }
+     Start-Sleep -Milliseconds 500
+   }
+   if (-not $health) {
+     throw "PostgreSQL pool recovery timed out after 15s. Last error: $lastErr"
+   }
+
    $afterNode = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($svc.ProcessId) AND Name='node.exe'" | Select-Object -First 1
-   if (-not $health.ok -or -not $afterNode -or $afterNode.ProcessId -ne $beforeNode.ProcessId) {
-     throw "Pool recovery check failed or node.exe restarted unexpectedly"
+   if (-not $afterNode -or $afterNode.ProcessId -ne $beforeNode.ProcessId) {
+     throw "Pool recovery check failed: node.exe PID changed ($($beforeNode.ProcessId) -> $($afterNode.ProcessId))"
    }
    Get-Content "C:\ProgramData\MediNest\logs\medinest-stderr.log" -Tail 20
    ```
 * **Expected Result:**
   * **Test 5A:** `NewPid -ne OldPid`, `MediNestServer` returns `Running`, and `/api/health` responds `ok: true` within ~5–10s.
-  * **Test 5B-1:** `medinest-stderr.log` records the pool error (`PostgreSQL pool background error: terminating connection due to administrator command` / `57P01`), `/api/health` immediately returns `ok: true`, and `afterNode.ProcessId -eq beforeNode.ProcessId`.
-  * **SCM Verification:** `sc.exe qc MediNestServer` confirms `DEPENDENCIES` still lists the PostgreSQL 15 service.
+  * **Test 5B-1:** `medinest-stderr.log` records the pool error (`PostgreSQL pool background error: terminating connection due to administrator command` / `57P01`), bounded polling observes `/api/health` returning `ok: true` within `<= 15s`, and `afterNode.ProcessId -eq beforeNode.ProcessId`.
+  * **SCM Verification:** `sc.exe qc MediNestServer` confirms `DEPENDENCIES` still lists the PostgreSQL 15 service (**Test 5B-2 remains DEFERRED**).
 * **Pass/Fail Criteria:** PASS if both **Test 5A** and **Test 5B-1** succeed and `sc.exe qc MediNestServer` confirms `DependOnService` is intact; FAIL if service does not auto-restart or pool fails to reconnect.
 * **Evidence to Collect:** Output of `sc.exe qc MediNestServer`, PID comparison tables from 5A and 5B-1, and tail of `medinest-stderr.log` / `medinest-stdout.log`.
 * **Risk if Failed:** Unattended backend crashes or transient PostgreSQL disconnects take down pharmacy billing until manual intervention.
@@ -263,12 +290,12 @@ Every validation area below specifies its applicability across three distinct de
 * **Prerequisites:** `.env` copied from `.env.example` to `C:\MediNest\.env`; `MediNestServer` registered (Test 5A).
 * **Exact Steps:**
   1. Verify `.env` uses **only** actual environment variables supported by the codebase (`.env.example`):
-     * **All Stages:** `PORT=3000`, `NODE_ENV=production`, `PGHOST=127.0.0.1`, `PGPORT=5432`, `PGDATABASE=medinest`, `PGUSER=medinest_app`, `PGPASSWORD=<STRONG_UNIQUE_PASSWORD>`, `PGSSL=disable`, `PGPOOL_MAX=20`, `PG_CONNECT_RETRIES=6`, `PHARMACY_DATA_DIR=C:\ProgramData\MediNest`, `AUTO_BACKUP_ENABLED=true`, `AUTO_BACKUP_HOUR=2`, `MIN_BACKUP_FREE_BYTES=33554432`.
-     * **Stage 1 Lab HTTP Only:** `BIND_HOST=0.0.0.0`, `TRUST_PROXY=false`, `COOKIE_SECURE=false`.
+     * **All Stages:** `PORT=3000`, `NODE_ENV=production`, `PGHOST=127.0.0.1`, `PGPORT=5432`, `PGDATABASE=medinest`, `PGUSER=medinest_app`, `PGPASSWORD=<configured-secret>`, `PGSSL=disable`, `PGPOOL_MAX=20`, `PG_CONNECT_RETRIES=6`, `PHARMACY_DATA_DIR=C:\ProgramData\MediNest`, `AUTO_BACKUP_ENABLED=true`, `AUTO_BACKUP_HOUR=2`, `MIN_BACKUP_FREE_BYTES=33554432`.
+     * **Stage 1 Local Testing (Host-Only vs. Isolated LAN):** Set `BIND_HOST=127.0.0.1` when testing only on the host PC; set `BIND_HOST=0.0.0.0` **only** when isolated LAN access is required. Keep `TRUST_PROXY=false`, `COOKIE_SECURE=false`.
      * **Stage 2 Pilot & Stage 3 Production (Mandatory HTTPS Gate):** `BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`.
      * Confirm `APP_URL` and `NG_ALLOWED_HOSTS` are left blank/unset on Windows deployments.
   2. **Service Privilege Assessment (`LocalSystem` vs. Dedicated Account):**
-     * Unmodified `tools\windows-install-service.ps1` runs `MediNestServer` under `LocalSystem` (`NT AUTHORITY\SYSTEM`).
+     * Unmodified `tools\windows-install-service.ps1` runs `MediNestServer` under `LocalSystem` (`NT AUTHORITY\SYSTEM`), which is acceptable for Stage 1 local testing.
      * For hardened Stage 2/3 deployments, a non-admin dedicated local account (e.g., `.\MediNestSvc` with `"Log on as a service"` / `SeServiceLogonRight`) can safely replace `LocalSystem` (verify in a lab VM first) because MediNest connects to PostgreSQL via TCP `scram-sha-256` (`server/db.ts:81-89`), binds unprivileged port `3000`, and only writes inside `PHARMACY_DATA_DIR` (`C:\ProgramData\MediNest`).
   3. Lock down `.env` and `PHARMACY_DATA_DIR` ACLs dynamically against the actual service `StartName` (removing broad `Users`, `Authenticated Users`, and `Everyone` explicit/inherited ACEs without locking out the service or Administrators):
      ```powershell
@@ -294,11 +321,14 @@ Every validation area below specifies its applicability across three distinct de
 
 ---
 
-### Test 7 — Pharmacy LAN Access & Firewall Configuration
-* **Stage Scope:** Stage 1 (HTTP Port `3000`), Stage 2 & Stage 3 (HTTPS Port `443`, Port `3000` Blocked on LAN)
-* **Prerequisites:** Host NIC connected to wired Gigabit Ethernet with static IPv4 or router MAC-DHCP reservation; network profile set to **Private** (`Set-NetConnectionProfile -NetworkCategory Private`).
+### Test 7 — Local / Isolated LAN Access & Firewall Configuration
+* **Stage Scope:** Stage 1 (`127.0.0.1` Host-Only or `0.0.0.0` Isolated LAN HTTP Port `3000`), Stage 2 & Stage 3 (HTTPS Port `443`, Port `3000` Blocked on LAN)
+* **Prerequisites:**
+  * Host-only local testing: `BIND_HOST=127.0.0.1` (no inbound LAN firewall rule required; disable TCP `3000` rule if unused).
+  * Isolated LAN or Stage 2/3 testing: Host NIC connected to wired Gigabit Ethernet with static IPv4 or router MAC-DHCP reservation; network profile set to **Private** (`Set-NetConnectionProfile -NetworkCategory Private`).
+  * **Public Internet Prohibition:** Never forward ports `3000`, `443`, or `5432` on routers/WAN interfaces, and never attach `Allow` rules to the `Public` Windows Firewall profile.
 * **Exact Steps:**
-  1. Verify Windows Firewall rules cleanly across PS 5.1 and PS 7 (port `5432` must **not** be opened):
+  1. Verify Windows Firewall rules cleanly across PS 5.1 and PS 7 (port `5432` must **never** be opened to LAN or Public; `Public` profile must have zero MediNest `Allow` rules):
      ```powershell
      Get-NetFirewallRule -DisplayName "MediNest*" |
        Where-Object { $_.Enabled.ToString() -eq 'True' } |
@@ -317,7 +347,8 @@ Every validation area below specifies its applicability across three distinct de
        Get-NetFirewallPortFilter |
        Where-Object { $_.LocalPort -eq '5432' }
      ```
-  2. **Stage 2 & Stage 3 Mandatory Firewall Cutover (Disable direct LAN HTTP 3000, allow Private/LocalSubnet HTTPS 443):**
+  2. **Host-Only Local Testing (`BIND_HOST=127.0.0.1`):** Disable the TCP `3000` LAN rule (`Disable-NetFirewallRule -DisplayName "MediNest LAN Server (TCP 3000)" -ErrorAction SilentlyContinue`) and verify `Invoke-RestMethod http://127.0.0.1:3000/api/health` succeeds while LAN probes to `<SERVER-LAN-IP>:3000` fail.
+  3. **Stage 2 & Stage 3 Mandatory Firewall Cutover (Disable direct LAN HTTP 3000, allow Private/LocalSubnet HTTPS 443):**
      ```powershell
      Disable-NetFirewallRule -DisplayName "MediNest LAN Server (TCP 3000)" -ErrorAction SilentlyContinue
      if (-not (Get-NetFirewallRule -DisplayName "MediNest HTTPS Server (TCP 443)" -ErrorAction SilentlyContinue)) {
@@ -325,13 +356,13 @@ Every validation area below specifies its applicability across three distinct de
          -Direction Inbound -Protocol TCP -LocalPort 443 -Profile Private -RemoteAddress LocalSubnet -Action Allow
      }
      ```
-  3. From a Counter PC on the pharmacy LAN:
-     - **Stage 1 Lab:** Confirm `http://<SERVER-LAN-IP>:3000/api/health` returns HTTP `200`, and `Test-NetConnection <SERVER-LAN-IP> -Port 5432` reports `TcpTestSucceeded : False`.
+  4. From a Counter PC on the isolated LAN (when testing LAN access):
+     - **Stage 1 Isolated LAN (`BIND_HOST=0.0.0.0`):** Confirm `http://<SERVER-LAN-IP>:3000/api/health` returns HTTP `200`, and `Test-NetConnection <SERVER-LAN-IP> -Port 5432` reports `TcpTestSucceeded : False`.
      - **Stage 2/3 Pilot & Prod:** Confirm `https://<SERVER-LAN-HOST>/api/health` returns HTTP `200` with trusted cert, `Test-NetConnection <SERVER-LAN-IP> -Port 3000` reports `False`, and `Test-NetConnection <SERVER-LAN-IP> -Port 5432` reports `False`.
-* **Expected Result:** Only the authorized stage web port (`3000` in Stage 1 Lab; `443` in Stage 2/3) accepts `Private`/`LocalSubnet` LAN connections; port `5432` is unreachable from all counter PCs.
-* **Pass/Fail Criteria:** PASS if Counter PC reaches `/api/health` on the authorized port and `5432` (plus `3000` in Stage 2/3) fails TCP test; FAIL if `5432` is reachable or `3000` remains exposed on Public/LAN in Stage 2/3.
-* **Evidence to Collect:** Firewall table output + Counter PC `Test-NetConnection` results.
-* **Risk if Failed:** Direct DB attacks from LAN, `Public` hotspot exposure, or `X-Forwarded-*` spoofing bypassing TLS proxy.
+* **Expected Result:** Host-only testing accepts loopback `127.0.0.1:3000` only; isolated LAN testing exposes only `3000` on `Private`/`LocalSubnet`; Stage 2/3 exposes only `443` on `Private`/`LocalSubnet`; port `5432` is unreachable from all counter PCs; zero `Public` or internet exposure exists.
+* **Pass/Fail Criteria:** PASS if authorized endpoint responds and `5432` (plus `3000` in host-only / Stage 2/3) fails remote TCP test; FAIL if `5432` is reachable or `Public`/internet exposure exists.
+* **Evidence to Collect:** Firewall table output + `Test-NetConnection` results.
+* **Risk if Failed:** Direct DB attacks from LAN, `Public` hotspot exposure, public internet exposure, or `X-Forwarded-*` spoofing bypassing TLS proxy.
 
 ---
 
@@ -383,60 +414,83 @@ Every validation area below specifies its applicability across three distinct de
 
 ---
 
-### Test 11 — Backup Scheduling, Verification, Confidentiality (BitLocker) & Restore Drill
-* **Stage Scope:** Stage 1, Stage 2, Stage 3
-* **Prerequisites:** Tests 1–6 PASS; `C:\ProgramData\MediNest\backups` writable by service account; off-site USB drive (`E:\`) or encrypted NAS share available.
+### Test 11 — Backup Scheduling, Verification & Isolated Restore Drill *(BitLocker Deferred to Stage 2/3)*
+* **Stage Scope:** Stage 1 (Local backup, replication test & `medinest_restore_test` drill), Stage 2 & Stage 3 (+ BitLocker & secondary-PC key recovery)
+* **Prerequisites:** Tests 1–6 PASS; `C:\ProgramData\MediNest\backups` writable by service account; local test destination folder (e.g., `C:\MediNestTestOffsite`) or USB drive (`E:\`) for Stage 1, or BitLocker-encrypted drive/NAS for Stage 2/3.
 * **Exact Steps:**
   1. Trigger a **Manual Verified Backup** via **Admin -> Verified PostgreSQL Backups -> Create Verified Backup Now**; verify `.dump` file on disk, `pg_restore TOC verified`, and SHA-256 checksum logged in `backup_records`.
-  2. **Confidentiality / Encryption-at-Rest (Stage 2 Mandatory Gate / Stage 3 Blocking):**
-     - Verify Stage 2/3 OS eligibility (`Windows 11 Pro` or currently supported `Windows Server`, or verified LTSC/active ESU exception per Test 1) and BitLocker-capable edition (`(Get-WindowsEdition -Online).Edition` is `Professional`/`Enterprise`/`Server*`), then confirm **BitLocker** is enabled on the host OS/data volume (`Get-BitLockerVolume -MountPoint C:`).
-     - Enable **BitLocker To Go** on at least **two rotated off-site USB drives** (`manage-bde -on E: -RecoveryPassword`), locking backups with a strong passphrase (enable auto-unlock only if `C:` is BitLocker-encrypted). Store each **48-digit Recovery Password** offline in >= 2 secure locations (never on the pharmacy PC). *(If backing up to a NAS UNC share instead of USB, verify SMBv3 `EncryptData` and NAS volume encryption.)*
-  3. Run off-site replication script (`tools\windows-backup-offsite.ps1`) and test disconnected-drive error handling:
+  2. Run off-site replication script (`tools\windows-backup-offsite.ps1`) to a local test folder (Stage 1) or encrypted USB/NAS (Stage 2/3), and test disconnected-drive error handling:
      ```powershell
+     $offsiteDest = "C:\MediNestTestOffsite" # Stage 1 local drill (use encrypted E:\MediNestOffsiteBackups in Stage 2/3)
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\MediNest\tools\windows-backup-offsite.ps1" `
-       -SourceDir "C:\ProgramData\MediNest\backups" -DestinationDir "E:\MediNestOffsiteBackups" -RetainCount 30
+       -SourceDir "C:\ProgramData\MediNest\backups" -DestinationDir $offsiteDest -RetainCount 30
      Get-Content "C:\ProgramData\MediNest\logs\offsite-backup.log" -Tail 15
      ```
-  4. **BitLocker Key-Recovery & Isolated Restore Drill (Never overwrite live `medinest` during drill):**
-     - Move the encrypted USB drive to a **secondary Windows PC**, unlock it using the **48-digit Recovery Password**, verify `Get-FileHash` matches `.dump.sha256`, and run `pg_restore --list`.
-     - Restore onto an **isolated test database** (`medinest_restore_test`):
+  3. **Isolated Restore Drill (Targets ONLY `medinest_restore_test` — Never Drops/Modifies Live `medinest`):**
+     - Pick the verified `.dump` archive and verify SHA-256 against `.dump.sha256` and TOC via `pg_restore.exe --list`.
+     - Execute `DROP DATABASE` and `CREATE DATABASE` in **separate `psql.exe` invocations** (never inside a single transaction block / multi-statement `-c`), guarded explicitly so `medinest` can never be targeted:
        ```powershell
-       $env:PGPASSWORD = "<postgres-superuser-password>"
+       $RestoreDb = "medinest_restore_test"
+       if ($RestoreDb -ne "medinest_restore_test") { throw "Safety abort: restore drill must target ONLY medinest_restore_test" }
+
+       $pgSec  = Read-Host "Enter postgres superuser password" -AsSecureString
+       $appSec = Read-Host "Enter medinest_app password" -AsSecureString
+
+       # Step A & B: Separate psql invocations to drop and recreate ONLY medinest_restore_test
+       $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $pgSec).Password
        try {
-         & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "DROP DATABASE IF EXISTS medinest_restore_test; CREATE DATABASE medinest_restore_test OWNER medinest_app ENCODING 'UTF8';"
+         & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+           -c "DROP DATABASE IF EXISTS medinest_restore_test;"
+         & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+           -c "CREATE DATABASE medinest_restore_test OWNER medinest_app ENCODING 'UTF8';"
        } finally {
          Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
        }
 
-       $env:PGPASSWORD = "<STRONG_UNIQUE_PASSWORD>"
+       # Step C: Restore into medinest_restore_test ONLY and verify row counts
+       $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $appSec).Password
        try {
-         $latestDump = (Get-ChildItem "E:\MediNestOffsiteBackups\*.dump" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+         $latestDump = (Get-ChildItem "$offsiteDest\*.dump" | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+         if (-not $latestDump) { throw "No .dump file found in $offsiteDest" }
          & "C:\Program Files\PostgreSQL\15\bin\pg_restore.exe" --clean --if-exists --no-owner --no-privileges --exit-on-error --single-transaction `
            -h 127.0.0.1 -p 5432 -U medinest_app -d medinest_restore_test $latestDump
+         & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U medinest_app -d medinest_restore_test `
+           -c "SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM medicines) AS medicines, (SELECT COUNT(*) FROM batches) AS batches, (SELECT COUNT(*) FROM sales) AS sales, (SELECT COUNT(*) FROM audit_logs) AS audit_logs;"
+       } finally {
+         Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+       }
+
+       # Step D: Clean up isolated test DB (separate psql invocation; leaves live medinest untouched)
+       $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $pgSec).Password
+       try {
+         & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres `
+           -c "DROP DATABASE IF EXISTS medinest_restore_test;"
        } finally {
          Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
        }
        ```
-     - Verify row counts (`users`, `medicines`, `batches`, `sales`, `audit_logs`) match source, then drop `medinest_restore_test`.
-  5. Verify `AUTO_DAILY` scheduled backup execution (`AUTO_BACKUP_ENABLED=true`, `AUTO_BACKUP_HOUR=2` or morning startup catch-up).
-* **Expected Result:** Verified `.dump` + `.sha256` produced and replicated; disconnected drive produces explicit error without harming primary backups; secondary PC BitLocker recovery + isolated restore succeed cleanly.
-* **Pass/Fail Criteria:** PASS if all steps succeed and BitLocker recovery drill passes; FAIL if unencrypted dumps leave the host in Stage 2/3 or restore fails.
-* **Evidence to Collect:** `Get-BitLockerVolume` status, `offsite-backup.log`, secondary-PC checksum verification, and `medinest_restore_test` table counts.
-* **Risk if Failed:** Unrecoverable data loss on disk failure or breach of pharmacy/patient confidentiality on stolen media.
+  4. Verify `AUTO_DAILY` scheduled backup execution (`AUTO_BACKUP_ENABLED=true`, `AUTO_BACKUP_HOUR=2` or morning startup catch-up).
+  5. **Confidentiality / BitLocker & Secondary-PC Recovery Drill (Deferred to Stage 2/3 Real-Data Gate):**
+     - In Stage 2/3 only: verify supported OS + BitLocker (`Get-BitLockerVolume -MountPoint C:`), enable **BitLocker To Go** (`manage-bde -on E: -RecoveryPassword`) across `>= 2` rotated USB drives (or SMBv3 + volume encryption on NAS), archive 48-digit Recovery Passwords in two offline locations, and unlock the USB drive on a secondary Windows PC using the 48-digit Recovery Password before restoring to `medinest_restore_test`.
+* **Expected Result:** Verified `.dump` + `.sha256` produced and replicated; disconnected drive produces explicit error without harming primary backups; isolated `medinest_restore_test` restore matches live source row counts while live `medinest` remains untouched. *(Stage 2/3 additionally verifies BitLocker & secondary-PC key recovery.)*
+* **Pass/Fail Criteria:** PASS in Stage 1 if backup, off-site copy, and isolated `medinest_restore_test` restore succeed cleanly without touching live `medinest`; Stage 2/3 additionally fails if BitLocker/recovery drill is incomplete.
+* **Evidence to Collect:** `offsite-backup.log`, `.sha256` verification, and `medinest_restore_test` row counts (+ `Get-BitLockerVolume` and secondary-PC recovery evidence in Stage 2/3).
+* **Risk if Failed:** Unrecoverable data loss on disk failure, broken restore workflow, or breach of pharmacy/patient confidentiality on stolen media in Stage 2/3.
 
 ---
 
-### Test 12 — Audit Log Integrity & Independent Off-Server Anchoring
-* **Stage Scope:** Stage 1 (internal chain + tamper test), Stage 2 & Stage 3 (live chain + daily external anchor)
+### Test 12 — Audit Log Integrity *(Off-Server Anchoring Deferred to Stage 2/3)*
+* **Stage Scope:** Stage 1 (internal chain + tamper negative test), Stage 2 & Stage 3 (live chain + daily external anchor)
 * **Prerequisites:** Tests 8–11 PASS; logged in as `admin`.
 * **Exact Steps:**
   1. Run **Verify Audit Chain** in Admin (`verifyAuditChain()` in `server/audit.ts:133-223`) and confirm `valid: true`.
-  2. **Stage 1 Lab Negative Test (Synthetic DB Only):** Inside a rolled-back or isolated test copy, alter one `audit_logs.reason` field via `psql` and confirm `verifyAuditChain()` detects `valid: false` at the exact tampered `seq`, then restore clean state.
-  3. **Stage 2/3 Independent External Anchoring (Mitigates Privileged SQL Rewrite / Tail Truncation):**
-     - Understand limitation: `verifyAuditChain()` uses an unkeyed SHA-256 chain (`server/audit.ts:22-61`) and proves **internal consistency only** (a privileged `postgres`/`medinest_app` writer could rewrite the entire chain or truncate trailing rows). Also note `exportAuditLogsExcelBuffer()` (`server/audit.ts:292-293`) caps exports at **`500`** rows (`server/audit.ts:272`).
-     - Record a daily external **Audit Anchor** (`date_utc`, `max_seq`, `max_entry_hash`, `dump_filename`, `dump_sha256`) alongside the rotated off-site backup:
+  2. **Stage 1 Negative Tamper Test (Synthetic DB Only):** Inside a rolled-back or isolated test copy, alter one `audit_logs.reason` field via `psql` and confirm `verifyAuditChain()` detects `valid: false` at the exact tampered `seq`, then restore clean state.
+  3. **Stage 2/3 Independent External Anchoring *(Deferred in Stage 1)*:**
+     - Limitation: `verifyAuditChain()` uses an unkeyed SHA-256 chain (`server/audit.ts:22-61`) proving **internal consistency only**, and `exportAuditLogsExcelBuffer()` (`server/audit.ts:292-293`) caps exports at **`500`** rows (`server/audit.ts:272`).
+     - In Stage 2/3, record a daily off-server **Audit Anchor** (`date_utc`, `max_seq`, `max_entry_hash`, `dump_filename`, `dump_sha256`) alongside the rotated off-site backup:
        ```powershell
-       $env:PGPASSWORD = "<STRONG_UNIQUE_PASSWORD>"
+       $appSec = Read-Host "Enter medinest_app password" -AsSecureString
+       $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', $appSec).Password
        try {
          & "C:\Program Files\PostgreSQL\15\bin\psql.exe" -h 127.0.0.1 -p 5432 -U medinest_app -d medinest -Atc `
            "SELECT COALESCE(MAX(seq),0) || ',' || COALESCE((SELECT entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1),'GENESIS') FROM audit_logs;"
@@ -445,15 +499,15 @@ Every validation area below specifies its applicability across three distinct de
        }
        ```
      - During weekly/monthly review, verify live `audit_logs WHERE seq = <anchored_max_seq>` still matches the off-server anchor's `entry_hash`.
-* **Expected Result:** `verifyAuditChain()` returns `valid: true`, detects synthetic row mutation in Lab, and live `entry_hash` at prior anchored `seq` matches external off-site records.
-* **Pass/Fail Criteria:** PASS if chain verification and external anchor match; FAIL on mismatch or missing anchor procedure in Stage 2/3.
-* **Evidence to Collect:** Audit verification screenshot + off-server anchor log entry.
-* **Risk if Failed:** Silent alteration or truncation of financial/inventory audit history by privileged insiders.
+* **Expected Result:** `verifyAuditChain()` returns `valid: true` and detects synthetic row mutation in Stage 1 *(Stage 2/3 additionally validates external anchor parity)*.
+* **Pass/Fail Criteria:** PASS in Stage 1 if chain verification and tamper test pass (Stage 2/3 additionally requires off-server anchor match).
+* **Evidence to Collect:** Audit verification screenshot (+ off-server anchor log entry in Stage 2/3).
+* **Risk if Failed:** Silent alteration or truncation of financial/inventory audit history.
 
 ---
 
-### Test 13 — Barcode Scanner Testing
-* **Stage Scope:** Stage 2 (Pilot on-site hardware), Stage 3 (Every counter terminal)
+### Test 13 — Barcode Scanner Testing *(Deferred to Stage 2/3 On-Site Hardware)*
+* **Stage Scope:** **Deferred in Stage 1 Local Testing**; required in **Stage 2** (Pilot on-site hardware) & **Stage 3** (Every counter terminal).
 * **Prerequisites:** Physical USB HID barcode scanner connected to Counter PC, configured for **US QWERTY** layout with trailing **`Enter` / `CR` suffix** (`src/pages/PosPage.tsx`).
 * **Exact Steps:**
   1. Open POS page on Counter PC, press `F2`, and confirm cursor focuses the search bar (`aria-label="Search medicine by brand, generic, code, barcode, or strength"`).
@@ -467,8 +521,8 @@ Every validation area below specifies its applicability across three distinct de
 
 ---
 
-### Test 14 — Thermal / A5 Receipt Printer Testing
-* **Stage Scope:** Stage 2 (Pilot on-site hardware), Stage 3 (Production printers)
+### Test 14 — Thermal / A5 Receipt Printer Testing *(Deferred to Stage 2/3 On-Site Hardware)*
+* **Stage Scope:** **Deferred in Stage 1 Local Testing**; required in **Stage 2** (Pilot on-site hardware) & **Stage 3** (Production printers).
 * **Prerequisites:** Physical 80mm thermal receipt printer or A5/A4 laser printer installed with Windows driver; Chromium/Edge print headers/footers disabled and margins/paper size matched (`src/components/ReceiptPrintModal.tsx`, `src/index.css`). *(Note: MediNest supports browser printing for `A5`, `80mm Thermal`, and `A4`—not raw ESC/POS commands and not 58mm paper.)*
 * **Exact Steps:**
   1. Print a completed multi-line invoice (including discount, due/paid split, English + UTF-8 product names, and pharmacy license/footer) in the target store format (`80mm Thermal` or `A5`).
@@ -533,6 +587,6 @@ Every validation area below specifies its applicability across three distinct de
 | Stage | Current Status | Readiness Verdict & Blocking Requirements |
 | --- | --- | --- |
 | **Linux Container Baseline** | Audited (Unmodified Source) | Codebase architecture (PostgreSQL 15, Node.js 22 + Express + TypeScript, React/Vite) is verified in the Linux sandbox only. Target Windows hardware execution remains **`0 / 16`**. |
-| **Stage 1 — Isolated Laboratory** | **READY TO BEGIN** | Ready for execution on a dedicated **Windows 11 Pro** / supported **Windows Server** lab machine (or optional **Windows 10** isolated compatibility-testing host) using **synthetic/seeded data only**. **Test 5B-2 is excluded/deferred** until manually validated in an isolated Windows 10/11 VM. |
-| **Stage 2 — Controlled Real-Data Pilot** | **HOLD / CONDITIONAL (BLOCKED)** | **Do not enter real pharmacy data** until: (1) Stage 1 Lab checks pass, (2) host runs an approved supported OS (**Windows 11 Pro**, supported **Windows Server**, or documented LTSC/active ESU exception—ordinary Windows 10 Pro 22H2 is rejected), (3) HTTPS TLS reverse proxy on port `443` (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`, TCP `3000` blocked on LAN) is active, (4) BitLocker + BitLocker To Go with offline recovery key custody are enabled, (5) daily off-server audit anchoring is active, and (6) on-site USB scanner, printer, and multi-counter workflows are tested. |
-| **Stage 3 — Production Go-Live** | **NOT READY (`NO-GO`)** | **`0 / 16` Windows target tests executed.** Production cutover is blocked until full Stage 1 + Stage 2 sign-off on an approved supported OS, a verified secondary-PC BitLocker key-recovery drill, an isolated off-site `pg_restore` drill, clean reboot recovery (Test 15), and UPS readiness verification are documented. |
+| **Stage 1 — Local / Isolated Lab Testing** | **READY TO BEGIN** | Ready for local execution on a 64-bit Windows 10 or Windows 11 PC (Home/Pro) or Windows Server using **synthetic/seeded data only** (`BIND_HOST=127.0.0.1` host-only, or `0.0.0.0` on isolated lab LAN; public internet exposure prohibited). Covers Tests 1–12, 15, and 16 (`Test 5B-2`, physical scanner/printer `13–14`, BitLocker, and TLS deferred to Stage 2/3). |
+| **Stage 2 — Controlled Real-Data Pilot** | **HOLD / CONDITIONAL (BLOCKED)** | **Out of scope for initial local testing; do not enter real pharmacy data** until: (1) Stage 1 local checks pass, (2) host runs an approved supported OS (**Windows 11 Pro**, supported **Windows Server**, or documented LTSC/active ESU exception—ordinary Windows 10 Pro 22H2 is rejected), (3) HTTPS TLS reverse proxy on port `443` (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`, TCP `3000` blocked on LAN) is active, (4) BitLocker + BitLocker To Go with offline recovery key custody are enabled, (5) daily off-server audit anchoring is active, and (6) on-site USB scanner (Test 13), printer (Test 14), and multi-counter workflows are tested. |
+| **Stage 3 — Production Go-Live** | **NOT READY (`NO-GO`)** | **`0 / 16` Windows target tests executed.** Production cutover and online hosting are out of scope for current local testing and remain blocked until full Stage 1 + Stage 2 sign-off on an approved supported OS, BitLocker key-recovery drill, isolated off-site `pg_restore` drill, reboot recovery (Test 15), and UPS readiness verification are documented. |

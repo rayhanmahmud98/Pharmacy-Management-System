@@ -15,16 +15,16 @@ Do not confuse the **three Deployment Security Stages** (security & data-handlin
 
 | Deployment Security Stage | Data Classification | Network & TLS Mode | Current Readiness |
 | --- | --- | --- | --- |
-| **Stage 1 — Isolated Laboratory** | **Synthetic / seeded test data only** (no real patient or pharmacy records) | Direct LAN HTTP (`BIND_HOST=0.0.0.0`, `TRUST_PROXY=false`, `COOKIE_SECURE=false`, TCP `3000` Private/LocalSubnet only) | **READY TO BEGIN** (`0 / 16` Windows tests executed) |
-| **Stage 2 — Controlled Real-Data Pilot** | Live parallel pharmacy records alongside existing ledger | **Mandatory HTTPS via trusted local TLS reverse proxy** (`TCP 443` Private/LocalSubnet; Node bound to `BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`; TCP `3000` LAN access **blocked**) | **HOLD / CONDITIONAL (BLOCKED)** |
+| **Stage 1 — Isolated Laboratory / Local Testing** | **Synthetic / seeded test data only** (no real patient or pharmacy records) | `BIND_HOST=127.0.0.1` for host-only testing, or `0.0.0.0` **only** for isolated local LAN access (`TRUST_PROXY=false`, `COOKIE_SECURE=false`; public internet prohibited) | **READY TO BEGIN** (`0 / 16` Windows tests executed) |
+| **Stage 2 — Controlled Real-Data Pilot** | Live parallel pharmacy records alongside existing ledger | **Mandatory HTTPS via trusted local TLS reverse proxy** (`TCP 443` Private/LocalSubnet; Node bound to `BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`; TCP `3000` LAN access **blocked**; public internet prohibited) | **HOLD / CONDITIONAL (BLOCKED)** |
 | **Stage 3 — Production Go-Live** | Sole authoritative pharmacy ledger & POS | **Mandatory HTTPS (`TCP 443`) + BitLocker + Off-Site Encrypted Backups + Daily External Audit Anchor + Rotated Credentials** | **NO-GO (NOT READY)** |
 
-> **Critical Transport Policy:** Direct HTTP LAN access (`http://<SERVER-LAN-IP>:3000`) is strictly restricted to **Stage 1 Isolated Laboratory** validation using synthetic data. Direct HTTP LAN access is **never acceptable** for real-data pilot (`Stage 2`) or production (`Stage 3`) because login passwords, `medinest_session` cookies, and patient/financial records traverse the network unencrypted.
+> **Critical Transport & Scope Policy:** Stage 1 covers **local synthetic-data testing only** (authentication, RBAC, inventory, FEFO, POS, finance, returns, audit integrity, local backup/`medinest_restore_test` restore, service recovery `5A`/`5B-1`, and reboot recovery `Test 15`). Physical USB barcode scanners, receipt printers, and production controls are **deferred to Stage 2/3**. Direct HTTP LAN access is **never acceptable** for real-data pilot (`Stage 2`) or production (`Stage 3`), and **public internet exposure is strictly prohibited across all stages**.
 
 ### Central Server & Client Topology
 
-* **Central Server PC (Windows 11 Pro or currently supported Windows Server 64-bit; Stage 1 lab compatibility only on Windows 10):**
-  * **Windows 10 End-of-Support Policy:** Windows 10 version 22H2 reached end of support on **October 14, 2025**. Ordinary **Windows 10 Pro** is **not** an approved real-data (`Stage 2`) or production (`Stage 3`) host. Windows 10 may remain an optional **Stage 1 isolated laboratory compatibility-testing platform** (synthetic data only), and may be used in Stage 2/3 **only** if a specifically eligible **LTSC** edition or active **Extended Security Updates (ESU)** arrangement is verified with its exact edition, version/build, and support/ESU validity documented.
+* **Central Server PC (Stage 1: Any 64-bit Windows 10/11 or Windows Server; Stage 2/3: Windows 11 Pro or currently supported Windows Server 64-bit):**
+  * **Stage 1 Local Compatibility vs. Stage 2/3 Production OS Policy:** For **Stage 1 isolated synthetic-data testing**, any 64-bit Windows 10 or Windows 11 PC (Home/Pro) or Windows Server running Node.js v22.18+ LTS and PostgreSQL 15 is sufficient without BitLocker or Pro-edition requirements. For **Stage 2 (real-data pilot)** and **Stage 3 (production)**, Windows 10 version 22H2 (EOL October 14, 2025) is **not** approved; require **Windows 11 Pro** or a currently supported **Windows Server** (`2022`/`2025`), unless a specifically eligible **Windows 10 LTSC** or active **Extended Security Updates (ESU)** arrangement is verified and documented (edition, version/build, and support/ESU validity).
   * Runs **PostgreSQL 15+** bound strictly to loopback (`127.0.0.1:5432`, `scram-sha-256` authentication).
   * Runs **MediNest Node.js v22 LTS (`node server.ts`)** via **NSSM** Windows Service `MediNestServer`, serving REST `/api/*` and the Vite production bundle (`dist/`).
   * **Stage 2 & Stage 3 Mandatory TLS Reverse Proxy (Caddy, Nginx, or IIS ARR):**
@@ -58,14 +58,14 @@ Do not confuse the **three Deployment Security Stages** (security & data-handlin
 
 | Component | Minimum Recommended (2 Counters + Admin) | Preferred Configuration (3+ Counters, High Volume) |
 | --- | --- | --- |
-| **OS** | **Windows 11 Pro** or currently supported **Windows Server** (64-bit, TPM 2.0 + BitLocker; *ordinary Windows 10 Pro is Stage 1 lab compatibility only*) | **Windows 11 Pro** or **Windows Server 2022 / 2025** Standard (64-bit, TPM 2.0 + BitLocker) |
+| **OS** | **Stage 2/3:** **Windows 11 Pro** or currently supported **Windows Server** (64-bit, TPM 2.0 + BitLocker). **Stage 1 local testing:** any 64-bit Windows 10/11 or Windows Server | **Windows 11 Pro** or **Windows Server 2022 / 2025** Standard (64-bit, TPM 2.0 + BitLocker) |
 | **CPU** | Intel Core i3 (12th Gen+) or AMD Ryzen 3 (5000+) | Intel Core i5 (12th Gen+) / Xeon / Ryzen 5 (6+ cores) |
 | **RAM** | 8 GB DDR4 | 16 GB DDR4/DDR5 |
 | **Storage** | 256 GB NVMe SSD (≥ 30 GB free) | 512 GB NVMe SSD (or RAID-1 mirror) + ≥ 2 rotated BitLocker To Go USB 3.0 drives / encrypted NAS |
 | **Network** | 1 Gbps wired Ethernet (Cat6 to router/switch) | 1 Gbps wired Ethernet (static IP / MAC DHCP reservation) |
 | **Power** | 650VA Offline/Line-Interactive UPS | 1000VA+ Online/Line-Interactive UPS with ≥ 15 min runtime |
 
-> **Windows OS Support & BitLocker Edition Policy:** Ordinary Windows 10 Pro (22H2 EOL October 14, 2025) is **not** an approved Stage 2 or Stage 3 host; use **Windows 11 Pro** or a currently supported **Windows Server** edition with TPM 2.0 + BitLocker (unless a verified **Windows 10 LTSC** or active **ESU** arrangement is documented with edition, version, and support/ESU validity). Windows **Home** editions lack BitLocker drive management and are unsupported for Stage 2/3.
+> **Windows OS Support & BitLocker Edition Policy:** BitLocker and Windows 11 Pro / supported Windows Server OS requirements apply to **Stage 2 real-data pilot** and **Stage 3 production** (ordinary Windows 10 Pro 22H2 reached EOL October 14, 2025 and is not approved for Stage 2/3 unless verified **LTSC** or active **ESU** validity is documented; Windows **Home** editions lack BitLocker). For **Stage 1 isolated local testing with synthetic data**, any 64-bit Windows 10 or Windows 11 PC is acceptable without BitLocker.
 
 **Dedicated Server Hygiene Rule**: Do not use the MediNest server PC for gaming, torrenting, unverified downloads, personal web browsing, or unapproved USB drives. Unrelated software increases malware risk, steals RAM/disk I/O from PostgreSQL WAL commits, and risks unplanned reboots during active billing.
 
@@ -104,7 +104,7 @@ Do not confuse the **three Deployment Security Stages** (security & data-handlin
      ```
 8. Copy the repository to `C:\MediNest`, copy `.env.example` to `C:\MediNest\.env` (insert secrets directly into the ACL-protected `.env` file; never embed real credentials in scripts or docs), configure stage-appropriate network flags:
    * **Common Keys (All Stages):** `PORT=3000`, `NODE_ENV=production`, `PGHOST=127.0.0.1`, `PGPORT=5432`, `PGDATABASE=medinest`, `PGUSER=medinest_app`, `PGPASSWORD=<configured-secret>`, `PGSSL=disable`, `PGPOOL_MAX=20`, `PG_CONNECT_RETRIES=6`, `PHARMACY_DATA_DIR=C:\ProgramData\MediNest`, `AUTO_BACKUP_ENABLED=true`, `AUTO_BACKUP_HOUR=2`, `MIN_BACKUP_FREE_BYTES=33554432`.
-   * **Stage 1 Lab Only (Synthetic Data):** `BIND_HOST=0.0.0.0`, `TRUST_PROXY=false`, `COOKIE_SECURE=false`.
+   * **Stage 1 Local Testing (Synthetic Data Only):** `BIND_HOST=127.0.0.1` for host-only testing (or `BIND_HOST=0.0.0.0` **only** when isolated local LAN access is required), `TRUST_PROXY=false`, `COOKIE_SECURE=false`. Never expose to the public internet.
    * **Stage 2 Pilot & Stage 3 Production (Mandatory HTTPS TLS Reverse Proxy):** `BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`.
    Then install deterministic dependencies from `package-lock.json` using `npm ci` and build the production frontend:
    ```powershell
