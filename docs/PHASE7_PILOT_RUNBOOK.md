@@ -23,7 +23,8 @@ Do not confuse the **three Deployment Security Stages** (security & data-handlin
 
 ### Central Server & Client Topology
 
-* **Central Server PC (Windows 10/11 Pro or Windows Server 2019/2022 64-bit):**
+* **Central Server PC (Windows 11 Pro or currently supported Windows Server 64-bit; Stage 1 lab compatibility only on Windows 10):**
+  * **Windows 10 End-of-Support Policy:** Windows 10 version 22H2 reached end of support on **October 14, 2025**. Ordinary **Windows 10 Pro** is **not** an approved real-data (`Stage 2`) or production (`Stage 3`) host. Windows 10 may remain an optional **Stage 1 isolated laboratory compatibility-testing platform** (synthetic data only), and may be used in Stage 2/3 **only** if a specifically eligible **LTSC** edition or active **Extended Security Updates (ESU)** arrangement is verified with its exact edition, version/build, and support/ESU validity documented.
   * Runs **PostgreSQL 15+** bound strictly to loopback (`127.0.0.1:5432`, `scram-sha-256` authentication).
   * Runs **MediNest Node.js v22 LTS (`node server.ts`)** via **NSSM** Windows Service `MediNestServer`, serving REST `/api/*` and the Vite production bundle (`dist/`).
   * **Stage 2 & Stage 3 Mandatory TLS Reverse Proxy (Caddy, Nginx, or IIS ARR):**
@@ -57,14 +58,14 @@ Do not confuse the **three Deployment Security Stages** (security & data-handlin
 
 | Component | Minimum Recommended (2 Counters + Admin) | Preferred Configuration (3+ Counters, High Volume) |
 | --- | --- | --- |
-| **OS** | Windows 10 Pro / 11 Pro (64-bit, BitLocker-capable, updated) | Windows 11 Pro or Windows Server 2022 Standard (64-bit, TPM 2.0 + BitLocker) |
+| **OS** | **Windows 11 Pro** or currently supported **Windows Server** (64-bit, TPM 2.0 + BitLocker; *ordinary Windows 10 Pro is Stage 1 lab compatibility only*) | **Windows 11 Pro** or **Windows Server 2022 / 2025** Standard (64-bit, TPM 2.0 + BitLocker) |
 | **CPU** | Intel Core i3 (12th Gen+) or AMD Ryzen 3 (5000+) | Intel Core i5 (12th Gen+) / Xeon / Ryzen 5 (6+ cores) |
 | **RAM** | 8 GB DDR4 | 16 GB DDR4/DDR5 |
 | **Storage** | 256 GB NVMe SSD (≥ 30 GB free) | 512 GB NVMe SSD (or RAID-1 mirror) + ≥ 2 rotated BitLocker To Go USB 3.0 drives / encrypted NAS |
 | **Network** | 1 Gbps wired Ethernet (Cat6 to router/switch) | 1 Gbps wired Ethernet (static IP / MAC DHCP reservation) |
 | **Power** | 650VA Offline/Line-Interactive UPS | 1000VA+ Online/Line-Interactive UPS with ≥ 15 min runtime |
 
-> **Windows Edition Note:** Windows 10/11 **Home** lacks BitLocker drive management required for Stage 2 and Stage 3 data-at-rest confidentiality. Use **Windows 10/11 Pro (or Enterprise / Server)** with TPM 2.0 before Stage 2 real-data onboarding.
+> **Windows OS Support & BitLocker Edition Policy:** Ordinary Windows 10 Pro (22H2 EOL October 14, 2025) is **not** an approved Stage 2 or Stage 3 host; use **Windows 11 Pro** or a currently supported **Windows Server** edition with TPM 2.0 + BitLocker (unless a verified **Windows 10 LTSC** or active **ESU** arrangement is documented with edition, version, and support/ESU validity). Windows **Home** editions lack BitLocker drive management and are unsupported for Stage 2/3.
 
 **Dedicated Server Hygiene Rule**: Do not use the MediNest server PC for gaming, torrenting, unverified downloads, personal web browsing, or unapproved USB drives. Unrelated software increases malware risk, steals RAM/disk I/O from PostgreSQL WAL commits, and risks unplanned reboots during active billing.
 
@@ -259,7 +260,7 @@ Do **not** shut down the pharmacy's existing register/ledger during the pilot (`
 
 | Operational Pilot Stage | Mapping to Security Stages | Activities & Entry/Exit Controls |
 | --- | --- | --- |
-| **Stage A — Installation Validation** | Completes **Stage 1 Lab**, then prepares **Stage 2 Host** | Verify Windows 10/11 Pro host, PostgreSQL 15 (`127.0.0.1:5432`, `medinest_app` non-superuser), `MediNestServer` NSSM auto-start (`Test 5A`, `Test 5B-1`; *Test 5B-2 deferred*), TLS reverse proxy (`443`), direct port `3000` LAN block, BitLocker + BitLocker To Go, Counter PCs, USB scanner, and 80mm/A5 printer. |
+| **Stage A — Installation Validation** | Completes **Stage 1 Lab**, then prepares **Stage 2 Host** | Verify supported host OS (**Windows 11 Pro** or supported **Windows Server**, or documented active LTSC/ESU exception—never ordinary Windows 10 Pro), PostgreSQL 15 (`127.0.0.1:5432`, `medinest_app` non-superuser), `MediNestServer` NSSM auto-start (`Test 5A`, `Test 5B-1`; *Test 5B-2 deferred*), TLS reverse proxy (`443`), direct port `3000` LAN block, BitLocker + BitLocker To Go, Counter PCs, USB scanner, and 80mm/A5 printer. |
 | **Stage B — User & Credential Validation** | **Stage 2 Gate** | Rotate all default seeded credentials (`admin`, `manager`, `cashier`), issue individual personal staff accounts across all roles (no shared cashier logins), verify `403` restrictions on cashier terminals, and verify `Secure` HTTPS cookies. |
 | **Stage C — Parallel Controlled Transaction Validation** | **Stage 2 Execution** | Run parallel purchases, batch FEFO/expiry checks, multi-counter sales, returns, expenses, party dues, and independent counter closes without retiring the pharmacy's existing billing register. |
 | **Stage D — Daily End-of-Day Reconciliation (3–7 Days)** | **Stage 2 Execution** | Continue parallel operation for **3–7 consecutive days**; reconcile MediNest daily totals (gross sales, discounts, returns, cash vs. MFS/bank, expenses, counter expected cash, batch stock levels) against the existing pharmacy ledger at every shift close. |
@@ -286,7 +287,7 @@ Log every single anomaly immediately during pilot (never dismiss a one-time tran
 
 MediNest **is NOT production-ready** (`Stage 3: NO-GO`) and cannot advance past `Stage 2` until **every item** below is physically verified and signed off with evidence on target pharmacy hardware:
 
-- **Server & Service**: `[ ]` Windows 10/11 Pro + PostgreSQL 15 (`medinest_app` non-superuser, loopback `127.0.0.1:5432`) · `[ ]` `npm ci` + `npm run build` · `[ ]` `MediNestServer` NSSM auto-start (`Test 5A` & `Test 5B-1`; *Test 5B-2 deferred*) · `[ ]` Reboot recovery (`Test 15`) · `[ ]` Logs rotating · `[ ]` `/api/health` 200 OK
+- **Server & Service**: `[ ]` Supported OS verified (**Windows 11 Pro** or currently supported **Windows Server**; or documented eligible LTSC/active ESU exception—ordinary Windows 10 Pro 22H2 rejected) + PostgreSQL 15 (`medinest_app` non-superuser, loopback `127.0.0.1:5432`) · `[ ]` `npm ci` + `npm run build` · `[ ]` `MediNestServer` NSSM auto-start (`Test 5A` & `Test 5B-1`; *Test 5B-2 deferred*) · `[ ]` Reboot recovery (`Test 15`) · `[ ]` Logs rotating · `[ ]` `/api/health` 200 OK
 - **Network & HTTPS**: `[ ]` Static server LAN IP · `[ ]` TLS reverse proxy on port `443` with SAN cert + internal CA trusted on all Counter PCs · `[ ]` `BIND_HOST=127.0.0.1`, `TRUST_PROXY=true` (with `X-Forwarded-*` sanitized by proxy), `COOKIE_SECURE=true` · `[ ]` Direct TCP `3000` and `5432` blocked from Counter PCs · `[ ]` Counters 1–3, Admin, Inventory PCs connected
 - **Credentials & RBAC**: `[ ]` All default seeded credentials rotated (`0` default passwords usable) · `[ ]` Individual personal accounts issued (no shared cashier logins) · `[ ]` Least-privilege RBAC (`403` verified) & `.env` ACL hardened
 - **Encryption, Backup & Audit**: `[ ]` Host BitLocker enabled prior to Stage 2 · `[ ]` BitLocker To Go on `>= 2` rotated USB drives (or SMBv3 + NAS encryption) · `[ ]` Offline 48-digit recovery keys in 2 independent secure locations · `[ ]` Secondary-PC BitLocker recovery drill passed · `[ ]` Off-site isolated restore (`medinest_restore_test`) passed · `[ ]` Daily off-server external audit anchor matches live `audit_logs` + `verifyAuditChain()` valid
@@ -294,6 +295,6 @@ MediNest **is NOT production-ready** (`Stage 3: NO-GO`) and cannot advance past 
 - **Parallel Pilot Operation**: `[ ]` Staff trained · `[ ]` **3–7 day parallel ledger pilot** completed with zero unexplained daily cash, stock, or invoice mismatches vs. existing pharmacy ledger · `[ ]` All P0/P1 issues closed
 
 ### Final Deployment Readiness Summary
-* **Stage 1 — Isolated Laboratory:** **READY TO BEGIN** *(synthetic data only; `Test 5B-2` deferred; `0 / 16` Windows tests executed)*.
-* **Stage 2 — Controlled Real-Data Pilot:** **HOLD / BLOCKED** *(pending Stage 1 completion, HTTPS TLS reverse proxy + port `3000` LAN block, BitLocker + BitLocker To Go, default credential rotation, external audit anchor, and on-site hardware setup)*.
+* **Stage 1 — Isolated Laboratory:** **READY TO BEGIN** *(synthetic data only; optional Windows 10 compatibility testing permitted; `Test 5B-2` deferred; `0 / 16` Windows tests executed)*.
+* **Stage 2 — Controlled Real-Data Pilot:** **HOLD / BLOCKED** *(pending Stage 1 completion, supported OS verification [`Windows 11 Pro` / supported `Windows Server` / documented LTSC or active ESU], HTTPS TLS reverse proxy + port `3000` LAN block, BitLocker + BitLocker To Go, default credential rotation, external audit anchor, and on-site hardware setup)*.
 * **Stage 3 — Production Go-Live:** **NO-GO (NOT PRODUCTION-READY)** *(`0 / 16` Windows tests executed on target hardware)*.

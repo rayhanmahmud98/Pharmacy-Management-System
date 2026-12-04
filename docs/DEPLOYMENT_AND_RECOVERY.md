@@ -1,13 +1,13 @@
 # MediNest — Windows Production Deployment, Storage, Security & Recovery Guide
 
-This guide covers end-to-end production deployment of **MediNest** on a Windows Host PC serving multiple counter PCs on a local area network (LAN), backed by a central **PostgreSQL 15+** database. For hardware sizing, USB barcode scanner testing, receipt printer compatibility, staff onboarding, and the 5-stage controlled pharmacy pilot checklists, see [`docs/PHASE7_PILOT_RUNBOOK.md`](./PHASE7_PILOT_RUNBOOK.md). For the gated 16-area Windows 10/11 validation checklist (Stages 1–3, currently `0 / 16` target Windows tests executed), see [`docs/WINDOWS_DEPLOYMENT_CHECKLIST.md`](./WINDOWS_DEPLOYMENT_CHECKLIST.md).
+This guide covers end-to-end production deployment of **MediNest** on a Windows Host PC serving multiple counter PCs on a local area network (LAN), backed by a central **PostgreSQL 15+** database. For hardware sizing, USB barcode scanner testing, receipt printer compatibility, staff onboarding, and the 5-stage controlled pharmacy pilot checklists, see [`docs/PHASE7_PILOT_RUNBOOK.md`](./PHASE7_PILOT_RUNBOOK.md). For the gated 16-area Windows validation checklist (Stages 1–3, currently `0 / 16` target Windows tests executed), see [`docs/WINDOWS_DEPLOYMENT_CHECKLIST.md`](./WINDOWS_DEPLOYMENT_CHECKLIST.md).
 
 ---
 
 ## Section A — Clean Windows Installation Guide (Step-by-Step)
 
 1. **Confirm Host Machine Prerequisites**:
-   - OS: Windows Server 2019/2022 or Windows 10/11 Pro (64-bit), connected to a UPS battery backup.
+   - OS: **Windows 11 Pro** or a currently supported **Windows Server** edition (e.g., Windows Server 2022 / 2025, 64-bit, TPM 2.0 + BitLocker-capable), connected to a UPS battery backup. *(Windows 10 version 22H2 reached end of support on October 14, 2025; ordinary Windows 10 Pro is **not** an approved real-data pilot or production host and is limited to optional Stage 1 isolated compatibility testing unless a specifically eligible **LTSC** edition or active **ESU** arrangement is verified and documented with its edition, version, and support/ESU validity.)*
    - Install **Node.js v22 LTS** (64-bit Windows installer; `server.ts` executes natively under Node 22). Verify with `node -v`.
    - Install **PostgreSQL 15 or 16** for Windows (keep *Command Line Tools* checked so `pg_dump.exe` and `pg_restore.exe` are installed in `C:\Program Files\PostgreSQL\15\bin`).
    - Install **NSSM (Non-Sucking Service Manager)** and place `nssm.exe` in `C:\Tools\nssm\` (or on system `PATH`).

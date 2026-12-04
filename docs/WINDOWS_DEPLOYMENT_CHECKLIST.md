@@ -1,7 +1,7 @@
-# MediNest — Windows 10/11 Local Deployment & Pilot Validation Checklist
+# MediNest — Windows Local Deployment & Pilot Validation Checklist
 
 > **Current Windows Execution Status:** **`0 / 16` target-machine tests executed (`0 PASSED`).**
-> Automated TypeScript and integration checks executed in the Linux development container do **not** validate Windows 10/11 Service Control Manager (SCM), NSSM, Windows Defender Firewall, BitLocker, physical USB barcode scanners, thermal receipt printers, or target-host PostgreSQL 15 persistence. Mark a test `[x] PASS` **only** after collecting live execution evidence on the target Windows host.
+> Automated TypeScript and integration checks executed in the Linux development container do **not** validate Windows Service Control Manager (SCM), NSSM, Windows Defender Firewall, BitLocker, physical USB barcode scanners, thermal receipt printers, or target-host PostgreSQL 15 persistence. Mark a test `[x] PASS` **only** after collecting live execution evidence on the target Windows host.
 
 ---
 
@@ -10,18 +10,19 @@
 Every validation area below specifies its applicability across three distinct deployment stages:
 
 1. **Stage 1 — Isolated Laboratory Validation (Synthetic / Seeded Data Only)**
-   - Dedicated non-production Windows 10/11 Pro lab PC and isolated test LAN.
+   - Dedicated non-production **Windows 11 Pro** or supported **Windows Server** lab PC and isolated test LAN. Windows 10 (including ordinary Windows 10 Pro 22H2, which reached end of support on October 14, 2025) may be used strictly as an optional **Stage 1 isolated compatibility-testing platform** only.
    - Plain HTTP (`BIND_HOST=0.0.0.0`, `TRUST_PROXY=false`, `COOKIE_SECURE=false`) is permitted **strictly** for lab verification with synthetic/seeded data.
    - Destructive fault-injection tests (Test 5A, Test 5B-1, Test 16 scoped PID termination) are restricted to this stage.
 2. **Stage 2 — Controlled Real-Data Pilot (Parallel Ledger Operation)**
    - Live pharmacy workstation(s) running alongside existing paper/POS register; do **not** decommission existing billing ledgers during Stage 2.
-   - **Mandatory Security & Confidentiality Gates before entering real data:**
+   - **Mandatory Security, OS & Confidentiality Gates before entering real data:**
+     - **Supported Host OS:** **Windows 11 Pro** or a currently supported **Windows Server** edition (`2022` / `2025`, 64-bit). Ordinary **Windows 10 Pro** (22H2 EOL October 14, 2025) is **NOT approved** as a Stage 2 or Stage 3 host. A Windows 10 host is permitted **only** if a specifically eligible **LTSC** edition or active **Extended Security Updates (ESU)** arrangement is verified, with its exact edition, version/build, and support/ESU validity documented in Test 1 evidence.
      - Local TLS reverse proxy terminating **HTTPS on TCP `443`** in front of MediNest (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`; TCP `3000` LAN rule disabled).
      - **BitLocker** on the host OS/data drive and **BitLocker To Go** on rotated off-site USB backup drives (with offline 48-digit Recovery Password custody).
      - Daily off-server **Audit Hash-Chain Anchor** recorded alongside off-site backups.
      - Physical USB barcode scanner, receipt printer (`80mm Thermal` / `A5` / `A4`), and multi-counter (`COUNTER-1`, `COUNTER-2`, ...) testing completed on-site.
 3. **Stage 3 — Production Go-Live (Primary Pharmacy System)**
-   - **No-Go** until `16 / 16` applicable checks pass with collected evidence, a secondary-PC BitLocker key-recovery drill succeeds, and an isolated test-database restore drill succeeds.
+   - **No-Go** until `16 / 16` applicable checks pass with collected evidence on an approved supported OS (**Windows 11 Pro**, supported **Windows Server**, or documented LTSC/active ESU exception), a secondary-PC BitLocker key-recovery drill succeeds, and an isolated test-database restore drill succeeds.
    - Live destructive process-kill injection (Test 16) is **prohibited** in Stage 3; UPS graceful shutdown readiness is used instead.
 
 ---
@@ -60,30 +61,40 @@ Every validation area below specifies its applicability across three distinct de
 
 ## Detailed Validation Tests (Tests 1–16)
 
-### Test 1 — PostgreSQL 15 Installation & Configuration
+### Test 1 — Host OS Eligibility, PostgreSQL 15 Installation & Configuration
 * **Stage Scope:** Stage 1, Stage 2, Stage 3
 * **Prerequisites:**
-  * 64-bit Windows 10/11 Pro (or Windows Server 2019/2022) with Administrator access.
+  * 64-bit **Windows 11 Pro** or currently supported **Windows Server** (`2022` / `2025`) with Administrator access for Stage 2/3. *(Optional **Windows 10** is allowed for Stage 1 isolated compatibility testing only; ordinary Windows 10 Pro 22H2 reached EOL on October 14, 2025 and is not approved for Stage 2/3 unless a specifically eligible **LTSC** edition or active **ESU** arrangement is verified and documented.)*
   * PostgreSQL 15 installer with **Command Line Tools** (`pg_dump.exe`, `pg_restore.exe`, `psql.exe`) selected.
 * **Exact Steps:**
-  1. Confirm PostgreSQL 15 Windows service and binaries exist:
+  1. Verify exact Windows OS caption, version, build, and edition (`Stage 2/3` rejects ordinary EOL Windows 10 Pro 22H2 unless verified LTSC/active ESU documentation is attached):
+     ```powershell
+     $os = Get-CimInstance Win32_OperatingSystem
+     [PSCustomObject]@{
+       Caption     = $os.Caption
+       Version     = $os.Version
+       BuildNumber = $os.BuildNumber
+       Edition     = (Get-WindowsEdition -Online).Edition
+     }
+     ```
+  2. Confirm PostgreSQL 15 Windows service and binaries exist:
      ```powershell
      Get-Service -Name "postgresql*15*" | Format-Table Name, DisplayName, Status, StartType
      Get-ChildItem "C:\Program Files\PostgreSQL\15\bin" -Filter "pg_*.exe" | Select-Object Name
      ```
-  2. Inspect `postgresql.conf` (`listen_addresses` and `port`) and `pg_hba.conf` (authentication method) inside PostgreSQL 15's `data` directory:
+  3. Inspect `postgresql.conf` (`listen_addresses` and `port`) and `pg_hba.conf` (authentication method) inside PostgreSQL 15's `data` directory:
      ```powershell
      Select-String -Path "C:\Program Files\PostgreSQL\15\data\postgresql.conf" -Pattern "^listen_addresses|^port"
      Select-String -Path "C:\Program Files\PostgreSQL\15\data\pg_hba.conf" -Pattern "127\.0\.0\.1|::1"
      ```
-  3. Confirm TCP `5432` binds only to loopback (`127.0.0.1` / `::1`) and not `0.0.0.0`:
+  4. Confirm TCP `5432` binds only to loopback (`127.0.0.1` / `::1`) and not `0.0.0.0`:
      ```powershell
      Get-NetTCPConnection -LocalPort 5432 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess
      ```
-* **Expected Result:** PostgreSQL 15 service is `Running` with `Automatic` startup; `pg_dump.exe`, `pg_restore.exe`, and `psql.exe` are present; `listen_addresses = 'localhost'` on port `5432`; `pg_hba.conf` enforces `scram-sha-256` (never `trust`).
-* **Pass/Fail Criteria:** PASS if all commands return expected loopback binding, `scram-sha-256` auth, and required CLI tools; FAIL if PostgreSQL binds to `0.0.0.0:5432`, uses `trust`, or lacks CLI binaries.
-* **Evidence to Collect:** Screenshot or saved text output of `Get-Service`, `Get-NetTCPConnection`, and redacted `pg_hba.conf` lines.
-* **Risk if Failed:** Unauthenticated local DB access, exposed port `5432` on LAN, or broken backups (`admin.backup`).
+* **Expected Result:** Supported OS verified for the target stage (Windows 11 Pro or supported Windows Server, or documented LTSC/ESU exception for Stage 2/3); PostgreSQL 15 service is `Running` with `Automatic` startup; `pg_dump.exe`, `pg_restore.exe`, and `psql.exe` are present; `listen_addresses = 'localhost'` on port `5432`; `pg_hba.conf` enforces `scram-sha-256` (never `trust`).
+* **Pass/Fail Criteria:** PASS if OS meets stage policy (Stage 2/3 fails on ordinary EOL Windows 10 Pro 22H2 without verified LTSC/ESU documentation), loopback binding and `scram-sha-256` auth are active, and required CLI tools exist; FAIL if OS is unsupported/Home, PostgreSQL binds to `0.0.0.0:5432`, uses `trust`, or lacks CLI binaries.
+* **Evidence to Collect:** OS version/edition output (plus LTSC/ESU support validity record if claiming an exception), `Get-Service`, `Get-NetTCPConnection`, and redacted `pg_hba.conf` lines.
+* **Risk if Failed:** Unpatched EOL OS vulnerabilities, unauthenticated local DB access, exposed port `5432` on LAN, or broken backups (`admin.backup`).
 
 ---
 
@@ -378,7 +389,7 @@ Every validation area below specifies its applicability across three distinct de
 * **Exact Steps:**
   1. Trigger a **Manual Verified Backup** via **Admin -> Verified PostgreSQL Backups -> Create Verified Backup Now**; verify `.dump` file on disk, `pg_restore TOC verified`, and SHA-256 checksum logged in `backup_records`.
   2. **Confidentiality / Encryption-at-Rest (Stage 2 Mandatory Gate / Stage 3 Blocking):**
-     - Verify Windows edition (`(Get-WindowsEdition -Online).Edition` is `Pro`/`Enterprise`/`Server`) and confirm **BitLocker** is enabled on the host OS/data volume (`Get-BitLockerVolume -MountPoint C:`).
+     - Verify Stage 2/3 OS eligibility (`Windows 11 Pro` or currently supported `Windows Server`, or verified LTSC/active ESU exception per Test 1) and BitLocker-capable edition (`(Get-WindowsEdition -Online).Edition` is `Professional`/`Enterprise`/`Server*`), then confirm **BitLocker** is enabled on the host OS/data volume (`Get-BitLockerVolume -MountPoint C:`).
      - Enable **BitLocker To Go** on at least **two rotated off-site USB drives** (`manage-bde -on E: -RecoveryPassword`), locking backups with a strong passphrase (enable auto-unlock only if `C:` is BitLocker-encrypted). Store each **48-digit Recovery Password** offline in >= 2 secure locations (never on the pharmacy PC). *(If backing up to a NAS UNC share instead of USB, verify SMBv3 `EncryptData` and NAS volume encryption.)*
   3. Run off-site replication script (`tools\windows-backup-offsite.ps1`) and test disconnected-drive error handling:
      ```powershell
@@ -522,6 +533,6 @@ Every validation area below specifies its applicability across three distinct de
 | Stage | Current Status | Readiness Verdict & Blocking Requirements |
 | --- | --- | --- |
 | **Linux Container Baseline** | Audited (Unmodified Source) | Codebase architecture (PostgreSQL 15, Node.js 22 + Express + TypeScript, React/Vite) is verified in the Linux sandbox only. Target Windows hardware execution remains **`0 / 16`**. |
-| **Stage 1 — Isolated Laboratory** | **READY TO BEGIN** | Ready for execution on a dedicated Windows 10/11 Pro lab machine using **synthetic/seeded data only**. **Test 5B-2 is excluded/deferred** until manually validated in an isolated Windows 10/11 VM. |
-| **Stage 2 — Controlled Real-Data Pilot** | **HOLD / CONDITIONAL (BLOCKED)** | **Do not enter real pharmacy data** until: (1) Stage 1 Lab checks pass, (2) HTTPS TLS reverse proxy on port `443` (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`, TCP `3000` blocked on LAN) is active, (3) BitLocker + BitLocker To Go with offline recovery key custody are enabled, (4) daily off-server audit anchoring is active, and (5) on-site USB scanner, printer, and multi-counter workflows are tested. |
-| **Stage 3 — Production Go-Live** | **NOT READY (`NO-GO`)** | **`0 / 16` Windows target tests executed.** Production cutover is blocked until full Stage 1 + Stage 2 sign-off, a verified secondary-PC BitLocker key-recovery drill, an isolated off-site `pg_restore` drill, clean reboot recovery (Test 15), and UPS readiness verification are documented. |
+| **Stage 1 — Isolated Laboratory** | **READY TO BEGIN** | Ready for execution on a dedicated **Windows 11 Pro** / supported **Windows Server** lab machine (or optional **Windows 10** isolated compatibility-testing host) using **synthetic/seeded data only**. **Test 5B-2 is excluded/deferred** until manually validated in an isolated Windows 10/11 VM. |
+| **Stage 2 — Controlled Real-Data Pilot** | **HOLD / CONDITIONAL (BLOCKED)** | **Do not enter real pharmacy data** until: (1) Stage 1 Lab checks pass, (2) host runs an approved supported OS (**Windows 11 Pro**, supported **Windows Server**, or documented LTSC/active ESU exception—ordinary Windows 10 Pro 22H2 is rejected), (3) HTTPS TLS reverse proxy on port `443` (`BIND_HOST=127.0.0.1`, `TRUST_PROXY=true`, `COOKIE_SECURE=true`, TCP `3000` blocked on LAN) is active, (4) BitLocker + BitLocker To Go with offline recovery key custody are enabled, (5) daily off-server audit anchoring is active, and (6) on-site USB scanner, printer, and multi-counter workflows are tested. |
+| **Stage 3 — Production Go-Live** | **NOT READY (`NO-GO`)** | **`0 / 16` Windows target tests executed.** Production cutover is blocked until full Stage 1 + Stage 2 sign-off on an approved supported OS, a verified secondary-PC BitLocker key-recovery drill, an isolated off-site `pg_restore` drill, clean reboot recovery (Test 15), and UPS readiness verification are documented. |
